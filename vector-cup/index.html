@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1119">
+  <title>Vector Cup</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html { color-scheme: dark; }
+    body { margin: 0; min-height: 100svh; display: grid; place-items: center; background: #0b1119; color: #e6eef7; font: 1rem system-ui, sans-serif; }
+    main { width: min(24rem, calc(100% - 3rem)); }
+    h1 { font-size: 2rem; margin: 0 0 1rem; }
+    form { display: grid; gap: .65rem; }
+    input, button { font: inherit; padding: .75rem; border-radius: .4rem; }
+    input { border: 1px solid #738399; background: #172330; color: inherit; }
+    button { border: 0; background: #82e5f3; color: #07151d; font-weight: 650; }
+    button:disabled { opacity: .65; }
+    #status { min-height: 1.5em; color: #bccbdc; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Vector Cup</h1>
+    <form id="unlock" method="post">
+      <label for="passphrase">Passphrase</label>
+      <input id="passphrase" type="password" autocomplete="off" required>
+      <button type="submit">Unlock</button>
+    </form>
+    <p id="status" role="status"></p>
+    <noscript>Enable JavaScript to unlock the game.</noscript>
+  </main>
+  <script>
+    const url = new URL(location.href);
+    const linkPassphrase = url.searchParams.get('password');
+    if (linkPassphrase !== null) {
+      url.searchParams.delete('password');
+      history.replaceState(history.state, '', url);
+    }
+
+    const form = document.querySelector('#unlock');
+    const field = document.querySelector('#passphrase');
+    const button = form.querySelector('button');
+    const status = document.querySelector('#status');
+    let encryptedBundle;
+
+    async function unlock(passphrase) {
+      button.disabled = true;
+      field.disabled = true;
+      status.textContent = 'Unlocking…';
+      try {
+        if (!encryptedBundle) {
+          const response = await fetch('./game.bin', { referrerPolicy: 'no-referrer' });
+          if (!response.ok) throw new Error('Download failed');
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          if (bytes.length <= 44) throw new Error('Incomplete bundle');
+          encryptedBundle = bytes;
+        }
+        const material = await crypto.subtle.importKey(
+          'raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']
+        );
+        const key = await crypto.subtle.deriveKey(
+          { name: 'PBKDF2', hash: 'SHA-256', salt: encryptedBundle.subarray(0, 16), iterations: 600000 },
+          material, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
+        );
+        const plaintext = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: encryptedBundle.subarray(16, 28) }, key, encryptedBundle.subarray(28)
+        );
+        const game = JSON.parse(new TextDecoder().decode(plaintext));
+
+        const parsed = new DOMParser().parseFromString(game.html, 'text/html');
+        const style = parsed.createElement('style');
+        style.textContent = game.css;
+        parsed.head.append(style);
+        document.documentElement.replaceChildren(parsed.head, parsed.body);
+        const script = document.createElement('script');
+        script.textContent = game.script;
+        document.body.append(script);
+      } catch (error) {
+        status.textContent = error.name === 'OperationError'
+          ? 'Incorrect passphrase.'
+          : 'The game could not load. Try again.';
+        button.disabled = false;
+        field.disabled = false;
+        field.focus();
+      }
+    }
+
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const passphrase = field.value;
+      field.value = '';
+      void unlock(passphrase);
+    });
+    if (linkPassphrase) void unlock(linkPassphrase);
+  </script>
+</body>
+</html>
