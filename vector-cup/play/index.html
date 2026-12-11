@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>404 · Page not found</title>
+  <link rel="icon" href="data:,">
+  <style>html{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;font:1rem system-ui,sans-serif;text-align:center}main{padding:2rem}h1{font-size:4rem;margin:0}</style>
+</head>
+<body><main><h1>404</h1><p>Page not found</p></main>
+<script>
+async function unlock() {
+  const passphrase=new URL(location.href).searchParams.get('password');
+  if(!passphrase)return;
+  try {
+    const response=await fetch('./game.bin',{referrerPolicy:'no-referrer'});
+    if(!response.ok)return;
+    const encrypted=new Uint8Array(await response.arrayBuffer());
+    if(encrypted.length<=44)return;
+    const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(passphrase),'PBKDF2',false,['deriveKey']);
+    const key=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt:encrypted.subarray(0,16),iterations:600000},material,{name:'AES-GCM',length:256},false,['decrypt']);
+    const plaintext=await crypto.subtle.decrypt({name:'AES-GCM',iv:encrypted.subarray(16,28)},key,encrypted.subarray(28));
+    const game=JSON.parse(new TextDecoder().decode(plaintext));
+    const parsed=new DOMParser().parseFromString(game.html,'text/html');
+    const referrer=parsed.createElement('meta');referrer.name='referrer';referrer.content='no-referrer';
+    const style=parsed.createElement('style');style.textContent=game.css;parsed.head.prepend(referrer);parsed.head.append(style);
+    document.documentElement.replaceChildren(parsed.head,parsed.body);
+    const script=document.createElement('script');script.textContent=game.script;document.body.append(script);
+  } catch {}
+}
+void unlock();
+</script></body></html>
