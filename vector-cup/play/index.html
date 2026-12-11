@@ -14,7 +14,7 @@ async function unlock() {
   const passphrase=new URL(location.href).searchParams.get('password');
   if(!passphrase)return;
   try {
-    const response=await fetch('./game.bin',{referrerPolicy:'no-referrer'});
+    const response=await fetch('./game.bin',{referrerPolicy:'no-referrer',cache:'no-store'});
     if(!response.ok)return;
     const encrypted=new Uint8Array(await response.arrayBuffer());
     if(encrypted.length<=44)return;
