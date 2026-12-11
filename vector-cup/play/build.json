@@ -1,5 +1,79 @@
 {
-  "builtAt": "2026-12-11T19:22:27.569Z",
-  "sha256": "e4217082d3ec7ede0b2b0e62e395070c8b9b0b8cbc2109767986d86409ec1f56",
-  "ciphertextBytes": 997241
+  "builtAt": "2026-12-11T22:10:05.751Z",
+  "sha256": "46dde1152a60688936e184c4d37de290c1e2a3a7634e35db64a28b2d7ed6dca3",
+  "ciphertextBytes": 11016398,
+  "embeddedAssets": [
+    {
+      "path": "assets/miso/miso.glb",
+      "sha256": "ec849c61379148d0b62319ebe17b3f8abb1c98a7e39930fd8df7f7c41594d68e"
+    },
+    {
+      "path": "assets/miso/side-rest.json",
+      "sha256": "ff2ba6013f6c4897117b3834a4f669cbeae79916aecad5c3c836d526b777948e"
+    },
+    {
+      "path": "assets/v6/A03-court.jpg",
+      "sha256": "9916af7806b3e510e2cb91956e8b88605d76129baf70722e4315713ba23e2034"
+    },
+    {
+      "path": "assets/v6/A03-surface.jpg",
+      "sha256": "95d689dc4257844c2aecdb2927f0a932282f9f9e2905dd1d597de47e04c84459"
+    },
+    {
+      "path": "assets/v6/A06-court.jpg",
+      "sha256": "a7766de6871ea1c3c0f746c6ffefd77b4216077e8fce68c021de857ee222897e"
+    },
+    {
+      "path": "assets/v6/A06-surface.jpg",
+      "sha256": "10e1dbc1510691785474925e0ebff985955764c1250059cfdc1fb87f2ee325dc"
+    },
+    {
+      "path": "assets/v6/A08-court.jpg",
+      "sha256": "a6bd55136d4f29d7d8a338275374fbaf27c86f77575d5b7dc4b39c173101bf26"
+    },
+    {
+      "path": "assets/v6/A08-surface.jpg",
+      "sha256": "9fa843956ec389440ae6f0baa6d9854b77826b6bf7fe5cce9365590c3a4cf1b3"
+    },
+    {
+      "path": "assets/v6/A09-court.jpg",
+      "sha256": "0794c263f202735a1944d6c5f029615b41c54b7a2956a57620cc9da5bd5403f9"
+    },
+    {
+      "path": "assets/v6/A09-surface.jpg",
+      "sha256": "45d5fd99b594bba5d9e28f26e4393bd61cbd955777fdb50e8239c4e774cf9713"
+    },
+    {
+      "path": "assets/v6/A10-court.jpg",
+      "sha256": "3e76cf06527ed3e110be7426a803db187053d415f921ed10218175bc8bf057b9"
+    },
+    {
+      "path": "assets/v6/A10-surface.jpg",
+      "sha256": "9144ff5501fba6c406c55bb2ecaf12ea40875faefd3431ba5c12285316568d02"
+    },
+    {
+      "path": "assets/v6/A13-court.jpg",
+      "sha256": "f33e6776b433d4d6403ae4f5bc5a4608a441efe1bf2c1ff1d00fdaeb813b7fe1"
+    },
+    {
+      "path": "assets/v6/A13-surface.jpg",
+      "sha256": "a20eb2b2b8de5c46f6db7307995db9c649108bad463b7a90ded037c79e0ad8fa"
+    },
+    {
+      "path": "assets/v6/cloud-sky.jpg",
+      "sha256": "65e23b5d33ee97943eb878e6879f0ca6fa8ac2d525eb8c64ee35b8a99728e667"
+    },
+    {
+      "path": "assets/v6/leaf-spray.png",
+      "sha256": "68645434262ec38fb6b9abe6faf63c3c58661dab44c2400f6fbf1e13c6ef08e4"
+    },
+    {
+      "path": "assets/v6/limestone.jpg",
+      "sha256": "aae5d89e75255932017f5abb3a42a3c358fbe164ef3e809190680a7fd40cfe70"
+    },
+    {
+      "path": "assets/v6/redrock.jpg",
+      "sha256": "d070291d0ae8b1f1d39c724b5fdd05450c9f449a60af74dfdda0c06a58e3aeb2"
+    }
+  ]
 }
