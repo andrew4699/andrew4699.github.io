@@ -18,7 +18,13 @@ async function loadSoccer() {
 
   // Unity reads its backend options from the page URL. The release key stays in the fragment.
   url.searchParams.delete('password');
-  if (!url.searchParams.has('backend')) url.searchParams.set('backend', release.backend);
+  const backendOverride = url.searchParams.get('backend');
+  const previousProductionBackend = 'https://implausible-olympia-electromyographic.ngrok-free.dev';
+  const usesPreviousProductionBackend = backendOverride === previousProductionBackend
+    || backendOverride === previousProductionBackend + '/';
+  if (backendOverride === null || (release.backend === 'https://prod.misoarena.com/' && usesPreviousProductionBackend)) {
+    url.searchParams.set('backend', release.backend);
+  }
   url.hash = new URLSearchParams({ unlock: password }).toString();
   history.replaceState(null, '', url);
 
