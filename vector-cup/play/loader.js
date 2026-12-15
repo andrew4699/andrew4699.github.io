@@ -31,7 +31,13 @@ async function loadSoccer() {
   navigator.serviceWorker.addEventListener('message', ({ data, ports }) => {
     if (data?.releaseKey === version && ports[0]) ports[0].postMessage(key);
   });
-  await navigator.serviceWorker.register('./worker.js');
+  const registration = await navigator.serviceWorker.register('./worker.js');
+  // A returning player's previous worker may not read this package, so wait for any replacement.
+  await registration.update();
+  const latest = registration.installing ?? registration.waiting ?? registration.active;
+  while (latest && latest.state !== 'activated' && latest.state !== 'redundant') {
+    await new Promise(resolve => latest.addEventListener('statechange', resolve, { once: true }));
+  }
   await navigator.serviceWorker.ready;
   if (!navigator.serviceWorker.controller) {
     await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
