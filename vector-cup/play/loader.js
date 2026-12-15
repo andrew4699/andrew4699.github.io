@@ -1,3 +1,74 @@
+// Match the 30 frame holds and atlas gutters used by the in-game yarn loader.
+const yarnFrameMs = [
+  400, 130, 130, 170, 130, 130, 130, 130,
+  130, 130, 130, 130, 130, 170, 130, 400,
+  130, 170, 130, 130, 130, 130, 130, 130,
+  130, 130, 130, 170, 130, 130,
+];
+
+function showLoading(screen, assetRoot) {
+  const splash = document.createElement('div');
+  splash.id = 'soccer-loading';
+  splash.setAttribute('role', 'status');
+  const art = new Image();
+  art.className = 'loading-art';
+  art.alt = '';
+  art.src = assetRoot + 'Build/Loading/PawSave.png';
+  const status = document.createElement('div');
+  status.className = 'loading-status';
+  const label = document.createElement('span');
+  label.textContent = 'LOADING';
+  const yarn = document.createElement('div');
+  yarn.className = 'loading-yarn';
+  const atlas = new Image();
+  atlas.alt = '';
+  atlas.src = assetRoot + 'Build/Loading/MisoYarnLoader.png';
+  yarn.append(atlas);
+  status.append(label, yarn);
+  splash.append(art, status);
+  screen.replaceChildren(splash);
+
+  function resize() {
+    const scale = Math.sqrt(splash.clientWidth / 1920 * (splash.clientHeight / 1280));
+    splash.style.setProperty('--loading-pixel', `${scale}px`);
+  }
+  resize();
+  const observer = new ResizeObserver(resize);
+  observer.observe(splash);
+
+  const duration = yarnFrameMs.reduce((total, hold) => total + hold, 0);
+  let elapsed = 0;
+  const frames = yarnFrameMs.map((hold, frame) => {
+    const x = -(frame % 6 * 132 + 2) / 792 * 100;
+    const y = -(Math.floor(frame / 6) * 132 + 2) / 660 * 100;
+    const keyframe = { offset: elapsed / duration, transform: `translate(${x}%, ${y}%)`, easing: 'steps(1, end)' };
+    elapsed += hold;
+    return keyframe;
+  });
+  frames.push({ ...frames[0], offset: 1 });
+  atlas.style.transform = frames[0].transform;
+
+  const ready = Promise.allSettled([art.decode(), atlas.decode()]).then(() => {
+    if (!splash.isConnected) return;
+    // Transform animation can continue on the compositor during WebAssembly startup.
+    atlas.animate(frames, { duration, iterations: Infinity });
+    return new Promise(resolve => {
+      const fallback = setTimeout(resolve, 100);
+      requestAnimationFrame(() => {
+        clearTimeout(fallback);
+        setTimeout(resolve, 0);
+      });
+    });
+  });
+  function close() {
+    observer.disconnect();
+    splash.remove();
+    delete window.soccerLoadingPresented;
+  }
+  window.soccerLoadingPresented = close;
+  return { ready, close };
+}
+
 async function loadSoccer() {
   const url = new URL(location.href);
   const fragment = new URLSearchParams(url.hash.slice(1));
@@ -45,22 +116,23 @@ async function loadSoccer() {
 
   document.title = 'Miso Ball';
   const screen = document.querySelector('#game');
-  screen.textContent = 'Loading Miso Ball…';
   const assetRoot = './runtime/' + version + '/';
+  const splash = showLoading(screen, assetRoot);
   const loader = document.createElement('script');
   loader.src = assetRoot + release.build['loader.js'];
   try {
-    await new Promise((resolve, reject) => {
+    const loaded = new Promise((resolve, reject) => {
       loader.onload = resolve;
       loader.onerror = () => reject(new Error('The game loader could not be loaded.'));
       document.head.append(loader);
     });
+    await Promise.all([loaded, splash.ready]);
     const canvas = document.createElement('canvas');
     canvas.id = 'unity-canvas';
     canvas.width = 960;
     canvas.height = 600;
     canvas.tabIndex = -1;
-    screen.replaceChildren(canvas);
+    screen.prepend(canvas);
     await createUnityInstance(canvas, {
       dataUrl: assetRoot + release.build.data,
       frameworkUrl: assetRoot + release.build['framework.js'],
@@ -71,6 +143,7 @@ async function loadSoccer() {
       productVersion: '1.0',
     });
   } catch (error) {
+    splash.close();
     screen.textContent = error.message || 'Miso Ball could not start.';
   }
 }

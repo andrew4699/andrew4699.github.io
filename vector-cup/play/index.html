@@ -12,6 +12,22 @@
     main { display: grid; min-height: 100dvh; place-content: center; text-align: center; }
     h1 { font-size: 4rem; margin: 0; }
     #unity-canvas { display: block; width: 100vw; height: 100dvh; background: #171514; outline: none; }
+    #soccer-loading { position: fixed; inset: 0; z-index: 1; overflow: hidden; background: #171514; }
+    .loading-art { width: 100%; height: 100%; object-fit: cover; }
+    .loading-status {
+      position: absolute;
+      right: max(calc(48 * var(--loading-pixel)), env(safe-area-inset-right));
+      bottom: max(calc(48 * var(--loading-pixel)), env(safe-area-inset-bottom));
+      display: flex;
+      align-items: center;
+      gap: calc(24 * var(--loading-pixel));
+      color: white;
+      font: bold calc(27 * var(--loading-pixel)) Arial, sans-serif;
+      letter-spacing: calc(1.8 * var(--loading-pixel));
+      text-shadow: 0 1px 3px #171514;
+    }
+    .loading-yarn { width: calc(128 * var(--loading-pixel)); aspect-ratio: 1; overflow: hidden; }
+    .loading-yarn img { display: block; width: 618.75%; max-width: none; will-change: transform; }
   </style>
   <script src="./loader.js" defer></script>
 </head>
