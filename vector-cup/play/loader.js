@@ -98,6 +98,7 @@ async function loadSoccer() {
   }
   url.hash = new URLSearchParams({ unlock: password }).toString();
   history.replaceState(null, '', url);
+  window.installMobileViewport?.();
 
   navigator.serviceWorker.addEventListener('message', ({ data, ports }) => {
     if (data?.releaseKey === version && ports[0]) ports[0].postMessage(key);
