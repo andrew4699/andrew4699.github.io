@@ -13,7 +13,6 @@ function showLoading(screen, assetRoot) {
   const art = new Image();
   art.className = 'loading-art';
   art.alt = '';
-  art.src = assetRoot + 'Build/Loading/PawSave.png';
   const status = document.createElement('div');
   status.className = 'loading-status';
   const label = document.createElement('span');
@@ -27,8 +26,18 @@ function showLoading(screen, assetRoot) {
   status.append(label, yarn);
   splash.append(art, status);
   screen.replaceChildren(splash);
+  window.installMobileViewport?.();
 
+  const mobile = document.documentElement.classList.contains('soccer-mobile');
+  let portrait;
   function resize() {
+    const vertical = !mobile && splash.clientWidth <= splash.clientHeight * 1.15;
+    if (vertical !== portrait) {
+      portrait = vertical;
+      art.src = assetRoot + (portrait ? 'Build/Loading/PawSavePortrait.png' : 'Build/Loading/PawSave.png');
+      // Keep the wordmark visible on tablets and wide phones. Match SoccerLoadingScreen.
+      art.style.objectPosition = portrait ? '50% 38%' : '12% 44%';
+    }
     const scale = Math.sqrt(splash.clientWidth / 1920 * (splash.clientHeight / 1280));
     splash.style.setProperty('--loading-pixel', `${scale}px`);
   }
@@ -98,7 +107,6 @@ async function loadSoccer() {
   }
   url.hash = new URLSearchParams({ unlock: password }).toString();
   history.replaceState(null, '', url);
-  window.installMobileViewport?.();
 
   navigator.serviceWorker.addEventListener('message', ({ data, ports }) => {
     if (data?.releaseKey === version && ports[0]) ports[0].postMessage(key);
