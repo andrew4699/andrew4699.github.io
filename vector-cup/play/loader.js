@@ -13,6 +13,7 @@ function showLoading(screen, assetRoot) {
   const art = new Image();
   art.className = 'loading-art';
   art.alt = '';
+  art.src = assetRoot + 'Build/Loading/PawSave.png';
   const status = document.createElement('div');
   status.className = 'loading-status';
   const label = document.createElement('span');
@@ -28,16 +29,11 @@ function showLoading(screen, assetRoot) {
   screen.replaceChildren(splash);
   window.installMobileViewport?.();
 
-  const mobile = document.documentElement.classList.contains('soccer-mobile');
-  let portrait;
   function resize() {
-    const vertical = !mobile && splash.clientWidth <= splash.clientHeight * 1.15;
-    if (vertical !== portrait) {
-      portrait = vertical;
-      art.src = assetRoot + (portrait ? 'Build/Loading/PawSavePortrait.png' : 'Build/Loading/PawSave.png');
-      // Keep the wordmark visible on tablets and wide phones. Match SoccerLoadingScreen.
-      art.style.objectPosition = portrait ? '50% 38%' : '12% 44%';
-    }
+    // Match SoccerLoadingScreen. Narrow windows show the full landscape illustration.
+    const narrow = splash.clientWidth <= splash.clientHeight * 1.15;
+    art.style.objectFit = narrow ? 'contain' : 'cover';
+    art.style.objectPosition = narrow ? '50% 50%' : '12% 44%';
     const scale = Math.sqrt(splash.clientWidth / 1920 * (splash.clientHeight / 1280));
     splash.style.setProperty('--loading-pixel', `${scale}px`);
   }
@@ -89,6 +85,18 @@ function passwordFromVariant(variant) {
   });
 }
 
+// GitHub Pages occasionally answers 503. The service worker retries the game files the same way.
+async function retry(operation) {
+  for (let delay = 500; ; delay *= 2) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (delay > 8000) throw error;
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+}
+
 async function loadSoccer() {
   const url = new URL(location.href);
   const fragment = new URLSearchParams(url.hash.slice(1));
@@ -96,9 +104,11 @@ async function loadSoccer() {
   const password = fragment.get('unlock') ?? url.searchParams.get('password') ?? (variant && passwordFromVariant(variant));
   if (!password) return;
 
-  const response = await fetch('./release.json', { cache: 'no-store' });
-  if (!response.ok) return;
-  const { version, manifest } = await response.json();
+  const { version, manifest } = await retry(async () => {
+    const response = await fetch('./release.json', { cache: 'no-store' });
+    if (!response.ok) throw new Error('The release could not be read.');
+    return response.json();
+  });
   const text = new TextEncoder();
   const salt = Uint8Array.from(version.match(/../g), pair => parseInt(pair, 16));
   const material = await crypto.subtle.importKey('raw', text.encode(password), 'PBKDF2', false, ['deriveKey']);
@@ -108,25 +118,29 @@ async function loadSoccer() {
   const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData: text.encode('manifest') }, key, sealed.subarray(12));
   const release = JSON.parse(new TextDecoder().decode(decrypted));
 
-  // Unity reads its backend options from the page URL. The release key stays in the fragment.
+  // The release key stays in the fragment. Unity reads the release backend from the page rather than
+  // the address, so links stay short and never pin a stale server. `?backend=` remains a manual override.
   url.searchParams.delete('password');
   url.searchParams.delete('variant');
   const backendOverride = url.searchParams.get('backend');
   const previousProductionBackend = 'https://implausible-olympia-electromyographic.ngrok-free.dev';
   const usesPreviousProductionBackend = backendOverride === previousProductionBackend
     || backendOverride === previousProductionBackend + '/';
-  if (backendOverride === null || (release.backend === 'https://prod.misoarena.com/' && usesPreviousProductionBackend)) {
-    url.searchParams.set('backend', release.backend);
+  // Older releases wrote the backend into every address and invite, so drop those copies too.
+  if (backendOverride === release.backend || backendOverride === release.backend.replace(/\/$/, '')
+    || (release.backend === 'https://prod.misoarena.com/' && usesPreviousProductionBackend)) {
+    url.searchParams.delete('backend');
   }
+  window.soccerReleaseBackend = release.backend;
   url.hash = new URLSearchParams({ unlock: password }).toString();
   history.replaceState(null, '', url);
 
   navigator.serviceWorker.addEventListener('message', ({ data, ports }) => {
-    if (data?.releaseKey === version && ports[0]) ports[0].postMessage(key);
+    if (data?.releaseKey === version && ports[0]) ports[0].postMessage({ key, split: release.split });
   });
-  const registration = await navigator.serviceWorker.register('./worker.js');
+  const registration = await retry(() => navigator.serviceWorker.register('./worker.js'));
   // A returning player's previous worker may not read this package, so wait for any replacement.
-  await registration.update();
+  await retry(() => registration.update());
   const latest = registration.installing ?? registration.waiting ?? registration.active;
   while (latest && latest.state !== 'activated' && latest.state !== 'redundant') {
     await new Promise(resolve => latest.addEventListener('statechange', resolve, { once: true }));
@@ -136,6 +150,7 @@ async function loadSoccer() {
     await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
   }
 
+  caches.delete('UnityCache_GameLab_Miso Ball').catch(() => {});
   document.title = 'Miso Ball';
   const screen = document.querySelector('#game');
   const assetRoot = './runtime/' + version + '/';
@@ -163,6 +178,8 @@ async function loadSoccer() {
       companyName: 'GameLab',
       productName: 'Miso Ball',
       productVersion: '1.0',
+      // Unity's own cache can't revalidate these files, so it stored a full copy of every release without reusing it.
+      cacheControl: () => 'no-store',
     });
   } catch (error) {
     splash.close();
