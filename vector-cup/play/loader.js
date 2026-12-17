@@ -78,10 +78,22 @@ function showLoading(screen, assetRoot) {
   return { ready, close };
 }
 
+// A variant is the base64 of the password with every letter moved one place forward (a to b, Z to A).
+// Digits and symbols stay as they are. A "+" that a link turned into a space, URL-safe characters and missing padding are accepted.
+function passwordFromVariant(variant) {
+  const base64 = variant.replaceAll(' ', '+').replaceAll('-', '+').replaceAll('_', '/');
+  const shifted = new TextDecoder().decode(Uint8Array.from(atob(base64), char => char.charCodeAt(0)));
+  return shifted.replace(/[a-z]/gi, letter => {
+    const base = letter <= 'Z' ? 65 : 97;
+    return String.fromCharCode((letter.charCodeAt(0) - base + 25) % 26 + base);
+  });
+}
+
 async function loadSoccer() {
   const url = new URL(location.href);
   const fragment = new URLSearchParams(url.hash.slice(1));
-  const password = fragment.get('unlock') ?? url.searchParams.get('password');
+  const variant = url.searchParams.get('variant');
+  const password = fragment.get('unlock') ?? url.searchParams.get('password') ?? (variant && passwordFromVariant(variant));
   if (!password) return;
 
   const response = await fetch('./release.json', { cache: 'no-store' });
@@ -98,6 +110,7 @@ async function loadSoccer() {
 
   // Unity reads its backend options from the page URL. The release key stays in the fragment.
   url.searchParams.delete('password');
+  url.searchParams.delete('variant');
   const backendOverride = url.searchParams.get('backend');
   const previousProductionBackend = 'https://implausible-olympia-electromyographic.ngrok-free.dev';
   const usesPreviousProductionBackend = backendOverride === previousProductionBackend
