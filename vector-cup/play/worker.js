@@ -30,8 +30,8 @@ async function releaseAccess(clientId, version) {
   }
 }
 
-// GitHub Pages occasionally answers 503 or drops a transfer. The game needs about 130 requests to start,
-// and any one of them failing stops it, so try each again for up to half a minute.
+// GitHub Pages occasionally answers 503 or drops a transfer. Any failed request stops the game from starting,
+// so try each again for up to half a minute.
 const retryDelays = [500, 1000, 2000, 4000, 8000, 15000];
 
 async function download(url) {
