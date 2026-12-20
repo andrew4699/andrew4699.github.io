@@ -19,9 +19,11 @@ function installMobileViewport() {
     #game, #unity-container, #unity-canvas, #soccer-loading, #soccer-fullscreen {
       touch-action: none; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
     }
-    #game, #unity-container, #soccer-fullscreen-layer {
-      position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh;
+    html.soccer-mobile #game, html.soccer-mobile #unity-container, #soccer-fullscreen-layer {
+      position: fixed; inset: var(--soccer-view-top) auto auto var(--soccer-view-left) !important;
+      width: var(--soccer-view-width) !important; height: var(--soccer-view-height) !important;
       min-height: 0; transform-origin: top left;
+      transform: var(--soccer-view-transform) !important;
     }
     #unity-canvas, #soccer-loading {
       display: block; width: 100% !important; height: 100% !important;
@@ -29,8 +31,7 @@ function installMobileViewport() {
     #unity-canvas { position: absolute; inset: 0; }
     #soccer-fullscreen-layer {
       z-index: 3; pointer-events: none;
-      --hud-pixel: min(100vw / 670, 100vh / 360);
-      --hud-pixel: min(100vw / 670, 100dvh / 360);
+      --hud-pixel: min(var(--soccer-view-width) / 670, var(--soccer-view-height) / 360);
     }
     #soccer-fullscreen {
       position: absolute; right: calc(12 * var(--hud-pixel)); top: calc(10 * var(--hud-pixel));
@@ -51,29 +52,82 @@ function installMobileViewport() {
     }
     .soccer-mobile-gamma #soccer-fullscreen:active span { background: #226179f0; }
     #soccer-fullscreen svg { width: calc(19 * var(--hud-pixel)); height: calc(19 * var(--hud-pixel)); }
-    @media (orientation: portrait) {
-      #game, #unity-container, #soccer-fullscreen-layer {
-        width: 100vh !important; width: 100dvh !important; height: 100vw !important;
-        transform: translateX(100vw) rotate(90deg) !important;
-      }
-      #soccer-fullscreen-layer {
-        --hud-pixel: min(100vh / 670, 100vw / 360);
-        --hud-pixel: min(100dvh / 670, 100vw / 360);
-      }
-    }
   `;
   document.head.append(style);
 
+  // Choose a physical landscape direction once. Counter-rotate the browser's
+  // viewport when the OS rotates, including upside-down and opposite landscape.
+  const orientation = window.screen.orientation;
+  const normalizeAngle = angle => (angle % 360 + 360) % 360;
+  function screenAngle() {
+    return normalizeAngle(orientation?.angle ?? window.orientation
+      ?? (matchMedia('(orientation: landscape)').matches ? 90 : 0));
+  }
+  const startsLandscape = orientation?.type
+    ? orientation.type.startsWith('landscape')
+    : matchMedia('(orientation: landscape)').matches;
+  const landscapeAngle = normalizeAngle(screenAngle() + (startsLandscape ? 0 : 90));
+  let lockType = landscapeAngle < 180 ? 'landscape-primary' : 'landscape-secondary';
+  let rotation = 0;
+  const visual = window.visualViewport;
+  function updateViewport() {
+    const angle = screenAngle();
+    if (angle === landscapeAngle && orientation?.type?.startsWith('landscape')) lockType = orientation.type;
+    rotation = normalizeAngle(landscapeAngle - angle);
+    const swapped = rotation % 180 !== 0;
+    // During a rotation iOS can update the layout viewport before the visual
+    // viewport. Ignore the old measurements until they fit the new layout.
+    const visualFits = visual && visual.width > 0 && visual.height > 0
+      && visual.width <= innerWidth + 1 && visual.height <= innerHeight + 1;
+    const visibleWidth = visualFits ? visual.width : innerWidth;
+    const visibleHeight = visualFits ? visual.height : innerHeight;
+    const width = swapped ? visibleHeight : visibleWidth;
+    // A keyboard or orientation animation can temporarily shrink the viewport.
+    // Fit a landscape buffer while keeping the same physical direction.
+    const height = Math.min(width, swapped ? visibleWidth : visibleHeight);
+    const physicalWidth = swapped ? height : width;
+    const physicalHeight = swapped ? width : height;
+    const left = (visualFits ? visual.offsetLeft : 0) + (visibleWidth - physicalWidth) / 2;
+    const top = (visualFits ? visual.offsetTop : 0) + (visibleHeight - physicalHeight) / 2;
+    const translateX = rotation === 90 || rotation === 180 ? physicalWidth : 0;
+    const translateY = rotation === 180 || rotation === 270 ? physicalHeight : 0;
+    root.style.setProperty('--soccer-view-left', left + 'px');
+    root.style.setProperty('--soccer-view-top', top + 'px');
+    root.style.setProperty('--soccer-view-width', width + 'px');
+    root.style.setProperty('--soccer-view-height', height + 'px');
+    root.style.setProperty('--soccer-view-transform', `translate(${translateX}px, ${translateY}px) rotate(${rotation}deg)`);
+  }
+  updateViewport();
+  let viewportFrame = 0;
+  function viewportChanged() {
+    updateViewport();
+    if (viewportFrame) return;
+    viewportFrame = requestAnimationFrame(() => {
+      viewportFrame = 0;
+      updateViewport();
+    });
+  }
+  window.addEventListener('resize', viewportChanged);
+  window.addEventListener('orientationchange', viewportChanged);
+  orientation?.addEventListener('change', viewportChanged);
+  visual?.addEventListener('resize', viewportChanged);
+  visual?.addEventListener('scroll', viewportChanged);
+
   // Unity reads the unrotated layout size and maps browser input to local CSS pixels.
-  window.soccerCanvasRotated = () => matchMedia('(orientation: portrait)').matches;
+  window.soccerCanvasRotated = () => rotation % 180 !== 0;
   window.soccerCanvasPoint = (canvas, x, y) => {
     const rect = canvas.getBoundingClientRect();
-    return window.soccerCanvasRotated() ? [y - rect.top, rect.right - x] : [x - rect.left, y - rect.top];
+    switch (rotation) {
+      case 90: return [y - rect.top, rect.right - x];
+      case 180: return [rect.right - x, rect.bottom - y];
+      case 270: return [rect.bottom - y, x - rect.left];
+      default: return [x - rect.left, y - rect.top];
+    }
   };
   // Emscripten marshals each Touch's client coordinates before Unity receives it.
   // Give its callback a local-coordinate view of the contacts while leaving the real event intact.
   window.soccerCanvasTouchEvent = (canvas, event) => {
-    if (!window.soccerCanvasRotated()) return event;
+    if (!rotation) return event;
     const rect = canvas.getBoundingClientRect();
     const mapped = new Map();
     function mapTouches(touches) {
@@ -116,28 +170,31 @@ function installMobileViewport() {
 
   const fullscreen = () => document.fullscreenElement ?? document.webkitFullscreenElement;
   const installed = () => matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches || navigator.standalone;
-  const request = root.requestFullscreen ?? root.webkitRequestFullscreen;
-  const supported = request && (document.fullscreenEnabled ?? document.webkitFullscreenEnabled) !== false;
+  const request = () => root.requestFullscreen ?? root.webkitRequestFullscreen;
+  const supported = () => request() && (document.fullscreenEnabled ?? document.webkitFullscreenEnabled) !== false;
   let pending = false;
   async function lockLandscape() {
     try {
-      await window.screen.orientation?.lock?.('landscape');
+      await orientation?.lock?.(lockType);
     } catch { /* The CSS rotation still keeps the game in landscape. */ }
   }
   function changed() {
-    button.hidden = !supported || Boolean(fullscreen()) || installed();
+    viewportChanged();
+    button.hidden = !supported() || Boolean(fullscreen()) || installed();
     if (fullscreen() || installed()) lockLandscape();
   }
   document.addEventListener('fullscreenchange', changed);
   document.addEventListener('webkitfullscreenchange', changed);
+  window.addEventListener('pageshow', changed);
   changed();
+  if (!fullscreen() && !installed()) lockLandscape();
   button.addEventListener('click', async event => {
     event.stopPropagation();
     if (!event.isTrusted || pending || button.hidden || navigator.userActivation?.isActive === false) return;
     pending = true;
     try {
-      if (root.requestFullscreen) await request.call(root, { navigationUI: 'hide' });
-      else await request.call(root);
+      if (root.requestFullscreen) await request().call(root, { navigationUI: 'hide' });
+      else await request().call(root);
     } catch { /* Leave the button available to retry and keep the landscape view. */ }
     finally { pending = false; }
   });
@@ -146,10 +203,66 @@ function installMobileViewport() {
   }
 
   // The release loader removes the game contents on error. Remove the control at the same time.
+  const stopWakeLock = keepMobileScreenAwake();
   const game = document.getElementById('game');
   if (game) new MutationObserver(() => {
-    if (!game.querySelector('#unity-canvas, #soccer-loading')) layer.remove();
+    if (!game.querySelector('#unity-canvas, #soccer-loading')) {
+      layer.remove();
+      stopWakeLock();
+    }
   }).observe(game, { childList: true });
+}
+
+// The browser can release a screen lock when the game goes into the background.
+function keepMobileScreenAwake() {
+  if (!navigator.wakeLock) return () => {};
+  let active = true, pageVisible = true, pending = false, retry = false, lock = null;
+  async function acquire() {
+    if (!active || !pageVisible || document.hidden || lock) return;
+    if (pending) { retry = true; return; }
+    pending = true;
+    try {
+      const acquired = await navigator.wakeLock.request('screen');
+      if (!active || !pageVisible || document.hidden) {
+        await acquired.release();
+        return;
+      }
+      lock = acquired;
+      lock.addEventListener('release', () => {
+        if (lock === acquired) lock = null;
+      }, { once: true });
+      if (acquired.released) lock = null;
+    } catch { /* A hidden page, permission or battery policy can deny the lock. */ }
+    finally {
+      pending = false;
+      if (retry) { retry = false; acquire(); }
+    }
+  }
+  function release() {
+    const acquired = lock;
+    lock = null;
+    acquired?.release().catch(() => {});
+  }
+  function visibilityChanged() {
+    if (document.hidden) release();
+    else acquire();
+  }
+  function pageHidden() { pageVisible = false; release(); }
+  function pageShown() { pageVisible = true; acquire(); }
+  document.addEventListener('visibilitychange', visibilityChanged);
+  window.addEventListener('pagehide', pageHidden);
+  window.addEventListener('pageshow', pageShown);
+  // Retry from a real interaction if the browser initially denied the request.
+  window.addEventListener('pointerup', acquire, { capture: true, passive: true });
+  acquire();
+  return () => {
+    active = false;
+    release();
+    document.removeEventListener('visibilitychange', visibilityChanged);
+    window.removeEventListener('pagehide', pageHidden);
+    window.removeEventListener('pageshow', pageShown);
+    window.removeEventListener('pointerup', acquire, true);
+  };
 }
 
 // Keep the physical buffer stable during mobile browser chrome and orientation animation.
