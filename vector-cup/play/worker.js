@@ -6,6 +6,9 @@ const contentTypes = {
   png: 'image/png',
   jpg: 'image/jpeg',
   wav: 'audio/wav',
+  mp3: 'audio/mpeg',
+  ogg: 'audio/ogg',
+  m4a: 'audio/mp4',
 };
 
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
@@ -34,21 +37,95 @@ async function releaseAccess(clientId, version) {
 // so try each again for up to half a minute.
 const retryDelays = [500, 1000, 2000, 4000, 8000, 15000];
 
-async function download(url) {
+async function download(url, signal) {
   for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) throw signal.reason;
     let status = 503;
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, { signal });
       if (response.ok) return await response.arrayBuffer();
       status = response.status;
     } catch { } // A dropped connection.
+    if (signal?.aborted) throw signal.reason;
     const temporary = status >= 500 || status === 429 || status === 408;
     if (!temporary || attempt === retryDelays.length) throw Object.assign(new Error('Download failed'), { status });
-    await new Promise(resolve => setTimeout(resolve, retryDelays[attempt] * (.75 + Math.random() / 2)));
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', abort);
+        resolve();
+      }, retryDelays[attempt] * (.75 + Math.random() / 2));
+      function abort() {
+        clearTimeout(timer);
+        reject(signal.reason);
+      }
+      signal?.addEventListener('abort', abort, { once: true });
+    });
   }
 }
 
-async function serve(clientId, requestPath) {
+// Browsers request the first two bytes to probe media support, then arbitrary ranges for playback and seeking.
+// Each media part is independently authenticated and maps directly to its original byte offsets.
+function mediaRange(header, bytes) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!match || (!match[1] && !match[2])) return null;
+  const start = match[1] ? Number(match[1]) : Math.max(0, bytes - Number(match[2]));
+  const end = !match[1] || !match[2] ? bytes - 1 : Math.min(bytes - 1, Number(match[2]));
+  return Number.isSafeInteger(start) && start >= 0 && start <= end && start < bytes ? { start, end } : null;
+}
+
+async function serveMedia(request, headers, bytes, chunkBytes, open) {
+  headers['Accept-Ranges'] = 'bytes';
+  const range = request.method === 'GET' ? request.headers.get('Range') : null;
+  const interval = range === null ? { start: 0, end: bytes - 1 } : mediaRange(range, bytes);
+  if (!interval) {
+    headers['Content-Range'] = `bytes */${bytes}`;
+    return new Response(null, { status: 416, headers });
+  }
+  const { start, end } = interval;
+  const status = range === null ? 200 : 206;
+  headers['Content-Length'] = end - start + 1;
+  if (range !== null) headers['Content-Range'] = `bytes ${start}-${end}/${bytes}`;
+  if (request.method === 'HEAD') return new Response(null, { status, headers });
+
+  const abort = new AbortController();
+  const onAbort = () => abort.abort(request.signal.reason);
+  request.signal.addEventListener('abort', onAbort, { once: true });
+  if (request.signal.aborted) onAbort();
+  const firstPart = Math.floor(start / chunkBytes);
+  const lastPart = Math.floor(end / chunkBytes);
+  let next = firstPart;
+  let cancelled = false;
+  function cleanup() {
+    request.signal.removeEventListener('abort', onAbort);
+  }
+  async function piece(part) {
+    const data = await open(part, abort.signal);
+    const offset = part * chunkBytes;
+    return data.subarray(Math.max(0, start - offset), Math.min(data.length, end - offset + 1));
+  }
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        controller.enqueue(await piece(next++));
+        if (next > lastPart) {
+          cleanup();
+          controller.close();
+        }
+      } catch (error) {
+        cleanup();
+        if (!cancelled) controller.error(error);
+      }
+    },
+    cancel() {
+      cancelled = true;
+      cleanup();
+      abort.abort();
+    },
+  }, { highWaterMark: 0 });
+  return new Response(body, { status, headers });
+}
+
+async function serve(clientId, requestPath, request) {
   const match = /^([a-f0-9]{32})\/((?:Build|StreamingAssets)\/.+)$/.exec(requestPath);
   if (!match) return new Response(null, { status: 404 });
   const [, version, encodedPath] = match;
@@ -56,15 +133,19 @@ async function serve(clientId, requestPath) {
   const access = await releaseAccess(clientId, version);
   if (!access) return new Response(null, { status: 404 });
 
-  const { parts = 1, bytes } = access.split[path] ?? {};
-  async function open(part) {
-    const asset = new URL('encrypted/' + encodedPath + '.enc' + (parts > 1 ? '.' + part : ''), self.registration.scope);
+  const { parts = 1, bytes, chunkBytes } = access.split[path] ?? {};
+  const multipart = chunkBytes || parts > 1;
+  async function open(part, signal) {
+    const asset = new URL('encrypted/' + encodedPath + '.enc' + (multipart ? '.' + part : ''), self.registration.scope);
     asset.searchParams.set('v', version);
-    const sealed = new Uint8Array(await download(asset));
-    const name = parts > 1 ? `${path}#${part}/${parts}` : path;
+    const sealed = new Uint8Array(await download(asset, signal));
+    const name = multipart ? `${path}#${part}/${parts}` : path;
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData: new TextEncoder().encode(name) },
       access.key, sealed.subarray(12)));
   }
+
+  const headers = { 'Content-Type': contentTypes[path.split('.').at(-1)] ?? 'application/octet-stream', 'Cache-Control': 'no-store' };
+  if (chunkBytes) return serveMedia(request, headers, bytes, chunkBytes, open);
 
   // Hold one or two parts in memory, never the whole file.
   let next = 1;
@@ -79,7 +160,6 @@ async function serve(clientId, requestPath) {
       if (next === parts) controller.close();
     },
   });
-  const headers = { 'Content-Type': contentTypes[path.split('.').at(-1)] ?? 'application/octet-stream', 'Cache-Control': 'no-store' };
   // Unity reads into one buffer of this size. Without it, Unity collects pieces and then copies them all.
   if (bytes) headers['Content-Length'] = bytes;
   return new Response(packed.pipeThrough(new DecompressionStream('gzip')), { headers });
@@ -88,7 +168,7 @@ async function serve(clientId, requestPath) {
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   if (url.origin === self.location.origin && url.pathname.startsWith(prefix)) {
-    event.respondWith(serve(event.clientId, url.pathname.slice(prefix.length))
+    event.respondWith(serve(event.clientId, url.pathname.slice(prefix.length), event.request)
       .catch(error => new Response(null, { status: error.status ?? 404 })));
   }
 });

@@ -156,6 +156,7 @@ async function loadSoccer() {
   const screen = document.querySelector('#game');
   const assetRoot = './runtime/' + version + '/';
   const splash = showLoading(screen, assetRoot);
+  let stopCanvasWatch;
   const loader = document.createElement('script');
   loader.src = assetRoot + release.build['loader.js'];
   try {
@@ -171,7 +172,7 @@ async function loadSoccer() {
     canvas.height = 600;
     canvas.tabIndex = -1;
     screen.prepend(canvas);
-    await createUnityInstance(canvas, {
+    const config = {
       dataUrl: assetRoot + release.build.data,
       frameworkUrl: assetRoot + release.build['framework.js'],
       codeUrl: assetRoot + release.build.wasm,
@@ -181,8 +182,11 @@ async function loadSoccer() {
       productVersion: '1.0',
       // Unity's own cache can't revalidate these files, so it stored a full copy of every release without reusing it.
       cacheControl: () => 'no-store',
-    });
+    };
+    stopCanvasWatch = configureSoccerCanvas(canvas, config);
+    await createUnityInstance(canvas, config);
   } catch (error) {
+    stopCanvasWatch?.();
     splash.close();
     screen.textContent = error.message || 'Miso Ball could not start.';
   }
