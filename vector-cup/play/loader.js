@@ -132,6 +132,7 @@ async function loadSoccer() {
     url.searchParams.delete('backend');
   }
   window.soccerReleaseBackend = release.backend;
+  window.soccerReleaseCommit = release.commitSha;
   url.hash = new URLSearchParams({ unlock: password }).toString();
   history.replaceState(null, '', url);
 
