@@ -63,6 +63,83 @@ async function download(url, signal) {
   }
 }
 
+// Fetch only the small, format-independent startup packs ahead of Unity.
+// Keep encrypted bytes per tab; the original request still performs sequential
+// authentication/decompression, and retries normally after a speculative failure.
+const startupPrefetch = new Map();
+const prefetchQueue = [];
+let prefetchActive = 0;
+const prefetchLimit = 2;
+const prefetchCapacity = 8;
+
+function prefetchKey(clientId, asset) { return clientId + '|' + asset.href; }
+
+function pumpStartupPrefetch() {
+  while (prefetchActive < prefetchLimit && prefetchQueue.length) {
+    const entry = prefetchQueue.shift();
+    if (entry.abort.signal.aborted) {
+      entry.reject(entry.abort.signal.reason);
+      continue;
+    }
+    prefetchActive++;
+    download(entry.asset, entry.abort.signal).then(entry.resolve, entry.reject).finally(() => {
+      prefetchActive--;
+      pumpStartupPrefetch();
+    });
+  }
+}
+
+function prefetchStartupPart(clientId, asset) {
+  const key = prefetchKey(clientId, asset);
+  if (startupPrefetch.has(key)) return startupPrefetch.get(key).task;
+  if (startupPrefetch.size >= prefetchCapacity) return Promise.resolve();
+  const entry = { asset, abort: new AbortController() };
+  entry.task = new Promise((resolve, reject) => {
+    Object.assign(entry, { resolve, reject });
+    prefetchQueue.push(entry);
+  });
+  entry.expiry = setTimeout(() => {
+    startupPrefetch.delete(key);
+    entry.abort.abort();
+  }, 30_000);
+  startupPrefetch.set(key, entry);
+  pumpStartupPrefetch();
+  return entry.task;
+}
+
+async function takeStartupPrefetch(clientId, asset, signal) {
+  const key = prefetchKey(clientId, asset);
+  const entry = startupPrefetch.get(key);
+  if (!entry) return download(asset, signal);
+  startupPrefetch.delete(key);
+  clearTimeout(entry.expiry);
+  const cancel = () => entry.abort.abort(signal.reason);
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    return await entry.task;
+  } catch {
+    return await download(asset, signal);
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+self.addEventListener('message', event => {
+  const { version, paths } = event.data?.startupPrefetch ?? {};
+  if (!event.source?.id || !/^[a-f0-9]{32}$/.test(version ?? '') || !Array.isArray(paths)) return;
+  const tasks = [];
+  for (const path of paths.slice(0, prefetchCapacity)) {
+    // The authenticated release manifest advertises these paths. Never accept
+    // arbitrary URLs, different asset folders, media, or multipart requests.
+    if (typeof path !== 'string' || !/^StreamingAssets\/Soccer\/startup\/(?:index\.json|[A-Za-z0-9_-]+\.pack)$/.test(path)) continue;
+    const asset = new URL('encrypted/' + path + '.enc', self.registration.scope);
+    asset.searchParams.set('v', version);
+    tasks.push(prefetchStartupPart(event.source.id, asset));
+  }
+  event.waitUntil(Promise.allSettled(tasks));
+});
+
 // Browsers request the first two bytes to probe media support, then arbitrary ranges for playback and seeking.
 // Each media part is independently authenticated and maps directly to its original byte offsets.
 function mediaRange(header, bytes) {
@@ -138,7 +215,9 @@ async function serve(clientId, requestPath, request) {
   async function open(part, signal) {
     const asset = new URL('encrypted/' + encodedPath + '.enc' + (multipart ? '.' + part : ''), self.registration.scope);
     asset.searchParams.set('v', version);
-    const sealed = new Uint8Array(await download(asset, signal));
+    const sealed = new Uint8Array(await (chunkBytes || multipart
+      ? download(asset, signal)
+      : takeStartupPrefetch(clientId, asset, signal)));
     const name = multipart ? `${path}#${part}/${parts}` : path;
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData: new TextEncoder().encode(name) },
       access.key, sealed.subarray(12)));

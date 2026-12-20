@@ -5,8 +5,55 @@ const yarnFrameMs = [
   130, 170, 130, 130, 130, 130, 130, 130,
   130, 130, 130, 170, 130, 130,
 ];
+// On a long wait the yarn runs out, shot for shot as in SoccerLoadingScreen. After two rounds of play the ball
+// unwinds, Miso looks at whoever is waiting, leaves, and comes back with another.
+const yarnRounds = 2, yarnStepMs = 150, yarnAway = 160;
+const yarnRunsOut = [
+  { hold: 400, frame: 12 }, { hold: 500, frame: 30 }, { hold: 500, frame: 31 }, { hold: 1000, frame: 32 },
+  { hold: 2200, frame: 33, label: 'OUT OF YARN' },
+  { hold: 1200, frame: 34, from: 0, to: yarnAway, label: 'GETTING MORE' },
+  { hold: 1000, frame: null, label: 'GETTING MORE' },
+  { hold: 1200, frame: 24, from: yarnAway, to: 0, back: true }, { hold: 300, frame: 24, back: true },
+];
 
-function showLoading(screen, assetRoot) {
+// Keyframes for the atlas, for the box around it and for each label. Only transform and opacity change, so the
+// compositor can keep Miso moving while WebAssembly has the main thread.
+function yarnAnimation() {
+  const shots = [];
+  for (let round = 0; round < yarnRounds; round++) yarnFrameMs.forEach((hold, frame) => shots.push({ hold, frame }));
+  for (const shot of yarnRunsOut) {
+    const { hold, frame, from, to } = shot;
+    if (from === undefined) {
+      shots.push(shot);
+      continue;
+    }
+    for (let at = 0, step = 0; at < hold; at += yarnStepMs, step++) {
+      shots.push({
+        ...shot, hold: yarnStepMs, frame: frame === 34 ? 34 + step % 2 : frame, hop: step % 2 ? -3 : 0,
+        from: from + (to - from) * at / hold, to: from + (to - from) * (at + yarnStepMs) / hold,
+      });
+    }
+  }
+  const duration = shots.reduce((total, { hold }) => total + hold, 0);
+  const atlas = [], box = [], labels = { 'LOADING': [], 'OUT OF YARN': [], 'GETTING MORE': [] };
+  let elapsed = 0;
+  for (const { hold, frame, from = 0, to = 0, hop = 0, back, label = 'LOADING' } of shots) {
+    const start = elapsed / duration, end = Math.min(1, (elapsed += hold) / duration);
+    const x = -((frame ?? 0) % 6 * 132 + 2) / 792 * 100, y = -(Math.floor((frame ?? 0) / 6) * 132 + 2) / 792 * 100;
+    const place = shift => `translate(${shift}%, ${hop}%) scaleX(${back ? -1 : 1})`;
+    const opacity = frame === null ? 0 : 1;
+    atlas.push({ offset: start, transform: `translate(${x}%, ${y}%)`, easing: 'steps(1, end)' });
+    box.push({ offset: start, transform: place(from), opacity }, { offset: end, transform: place(to), opacity });
+    for (const [text, keyframes] of Object.entries(labels)) {
+      keyframes.push({ offset: start, opacity: text === label ? 1 : 0, easing: 'steps(1, end)' });
+    }
+  }
+  atlas.push({ ...atlas[0], offset: 1 });
+  for (const keyframes of Object.values(labels)) keyframes.push({ ...keyframes[0], offset: 1 });
+  return { duration, atlas, box, labels };
+}
+
+function showLoading(screen, assetRoot, onClose) {
   const splash = document.createElement('div');
   splash.id = 'soccer-loading';
   splash.setAttribute('role', 'status');
@@ -16,8 +63,18 @@ function showLoading(screen, assetRoot) {
   art.src = assetRoot + 'Build/Loading/PawSave.png';
   const status = document.createElement('div');
   status.className = 'loading-status';
-  const label = document.createElement('span');
-  label.textContent = 'LOADING';
+  const { duration, atlas: frames, box, labels } = yarnAnimation();
+  const label = document.createElement('div');
+  label.className = 'loading-label';
+  const lines = Object.entries(labels).map(([text, keyframes]) => {
+    const line = document.createElement('span');
+    line.textContent = text;
+    line.style.opacity = keyframes[0].opacity;
+    // A screen reader only needs to hear that the game is loading.
+    if (text !== 'LOADING') line.setAttribute('aria-hidden', 'true');
+    label.append(line);
+    return { line, keyframes };
+  });
   const yarn = document.createElement('div');
   yarn.className = 'loading-yarn';
   const atlas = new Image();
@@ -41,22 +98,15 @@ function showLoading(screen, assetRoot) {
   const observer = new ResizeObserver(resize);
   observer.observe(splash);
 
-  const duration = yarnFrameMs.reduce((total, hold) => total + hold, 0);
-  let elapsed = 0;
-  const frames = yarnFrameMs.map((hold, frame) => {
-    const x = -(frame % 6 * 132 + 2) / 792 * 100;
-    const y = -(Math.floor(frame / 6) * 132 + 2) / 660 * 100;
-    const keyframe = { offset: elapsed / duration, transform: `translate(${x}%, ${y}%)`, easing: 'steps(1, end)' };
-    elapsed += hold;
-    return keyframe;
-  });
-  frames.push({ ...frames[0], offset: 1 });
   atlas.style.transform = frames[0].transform;
 
   const ready = Promise.allSettled([art.decode(), atlas.decode()]).then(() => {
     if (!splash.isConnected) return;
     // Transform animation can continue on the compositor during WebAssembly startup.
-    atlas.animate(frames, { duration, iterations: Infinity });
+    const timing = { duration, iterations: Infinity };
+    atlas.animate(frames, timing);
+    yarn.animate(box, timing);
+    for (const { line, keyframes } of lines) line.animate(keyframes, timing);
     return new Promise(resolve => {
       const fallback = setTimeout(resolve, 100);
       requestAnimationFrame(() => {
@@ -66,6 +116,7 @@ function showLoading(screen, assetRoot) {
     });
   });
   function close() {
+    try { onClose?.(); } catch { /* Optional shader cleanup must not delay the handoff. */ }
     observer.disconnect();
     splash.remove();
     delete window.soccerLoadingPresented;
@@ -117,6 +168,8 @@ async function loadSoccer() {
   const sealed = Uint8Array.from(atob(manifest), char => char.charCodeAt(0));
   const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData: text.encode('manifest') }, key, sealed.subarray(12));
   const release = JSON.parse(new TextDecoder().decode(decrypted));
+  // The manifest is authenticated; invalid links and failed unlocks never start reporting.
+  const diagnostics = window.soccerDiagnostics;
 
   // The release key stays in the fragment. Unity reads the release backend from the page rather than
   // the address, so links stay short and never pin a stale server. `?backend=` remains a manual override.
@@ -135,7 +188,10 @@ async function loadSoccer() {
   window.soccerReleaseCommit = release.commitSha;
   url.hash = new URLSearchParams({ unlock: password }).toString();
   history.replaceState(null, '', url);
+  try { diagnostics?.start(url.searchParams.get('backend') ?? release.backend, release.commitSha ?? version); }
+  catch { /* Diagnostics must not block the game. */ }
 
+  diagnostics?.stage('service-worker');
   navigator.serviceWorker.addEventListener('message', ({ data, ports }) => {
     if (data?.releaseKey === version && ports[0]) ports[0].postMessage({ key, split: release.split });
   });
@@ -155,8 +211,41 @@ async function loadSoccer() {
   document.title = 'Miso Ball';
   const screen = document.querySelector('#game');
   const assetRoot = './runtime/' + version + '/';
-  const splash = showLoading(screen, assetRoot);
-  let stopCanvasWatch;
+  // The encrypted manifest lists only universally needed, small core packs.
+  // The service worker fetches their ciphertext while Unity downloads its engine.
+  if (release.startupPrefetch?.length) {
+    try {
+      navigator.serviceWorker.controller.postMessage({ startupPrefetch: {
+        version, paths: release.startupPrefetch
+      } });
+    } catch { /* Unity will request the assets normally. */ }
+  }
+  let shaderWarmup;
+  const splash = showLoading(screen, assetRoot, () => shaderWarmup?.finish());
+  function createCanvas() {
+    const canvas = document.createElement('canvas');
+    canvas.id = 'unity-canvas';
+    canvas.width = 960;
+    canvas.height = 600;
+    canvas.tabIndex = -1;
+    canvas.addEventListener('webglcontextlost', () => {
+      try { shaderWarmup?.cancel(); } catch { }
+      diagnostics?.failUnity('webgl-context-lost', new Error('WebGL context lost'));
+    });
+    screen.prepend(canvas);
+    return canvas;
+  }
+  diagnostics?.stage('runtime-download');
+  let stopCanvasWatch, canvas;
+  if (release.shaderRecipe) {
+    try {
+      shaderWarmup = beginStartupShaderWarmup(assetRoot + release.shaderRecipe);
+      if (shaderWarmup) {
+        canvas = createCanvas();
+        shaderWarmup.attach(canvas);
+      }
+    } catch { try { shaderWarmup?.cancel(); } catch { } }
+  }
   const loader = document.createElement('script');
   loader.src = assetRoot + release.build['loader.js'];
   try {
@@ -166,12 +255,7 @@ async function loadSoccer() {
       document.head.append(loader);
     });
     await Promise.all([loaded, splash.ready]);
-    const canvas = document.createElement('canvas');
-    canvas.id = 'unity-canvas';
-    canvas.width = 960;
-    canvas.height = 600;
-    canvas.tabIndex = -1;
-    screen.prepend(canvas);
+    canvas ??= createCanvas();
     const config = {
       dataUrl: assetRoot + release.build.data,
       frameworkUrl: assetRoot + release.build['framework.js'],
@@ -184,8 +268,18 @@ async function loadSoccer() {
       cacheControl: () => 'no-store',
     };
     stopCanvasWatch = configureSoccerCanvas(canvas, config);
-    await createUnityInstance(canvas, config);
+    let wasmStarted = false;
+    await createUnityInstance(canvas, config, progress => {
+      // Unity's loader reserves the final 10% of progress for runtime initialization.
+      if (!wasmStarted && progress >= 0.9) {
+        wasmStarted = true;
+        diagnostics?.stage('wasm-initialization');
+      }
+    });
+    diagnostics?.stage('game-assets');
   } catch (error) {
+    diagnostics?.failUnity(undefined, error);
+    try { shaderWarmup?.cancel(); } catch { }
     stopCanvasWatch?.();
     splash.close();
     screen.textContent = error.message || 'Miso Ball could not start.';
@@ -193,4 +287,4 @@ async function loadSoccer() {
 }
 
 // Invalid links keep the same 404 surface as the previous release.
-loadSoccer().catch(() => {});
+loadSoccer().catch(error => window.soccerDiagnostics?.failUnity(undefined, error));

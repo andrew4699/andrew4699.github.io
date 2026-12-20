@@ -26,10 +26,14 @@
       letter-spacing: calc(1.8 * var(--loading-pixel));
       text-shadow: 0 1px 3px #171514;
     }
+    .loading-label { display: grid; justify-items: end; white-space: nowrap; }
+    .loading-label span { grid-area: 1 / 1; }
     .loading-yarn { width: calc(128 * var(--loading-pixel)); aspect-ratio: 1; overflow: hidden; }
     .loading-yarn img { display: block; width: 618.75%; max-width: none; will-change: transform; }
   </style>
   <script src="./mobile.js" defer></script>
+  <script src="./diagnostics.js" defer></script>
+  <script src="./shader-warmup.js" defer></script>
   <script src="./loader.js" defer></script>
 </head>
 <body><main id="game"><div><h1>404</h1><p>Page not found</p></div></main></body>
