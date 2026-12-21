@@ -188,12 +188,26 @@ async function loadSoccer() {
   window.soccerReleaseCommit = release.commitSha;
   url.hash = new URLSearchParams({ unlock: password }).toString();
   history.replaceState(null, '', url);
-  try { diagnostics?.start(url.searchParams.get('backend') ?? release.backend, release.commitSha ?? version); }
+  try { diagnostics?.start(url.searchParams.get('backend') ?? release.backend, release.commitSha ?? version, version); }
   catch { /* Diagnostics must not block the game. */ }
 
   diagnostics?.stage('service-worker');
   navigator.serviceWorker.addEventListener('message', ({ data, ports }) => {
-    if (data?.releaseKey === version && ports[0]) ports[0].postMessage({ key, split: release.split });
+    try {
+      diagnostics?.workerVersion(data?.workerVersion ?? data?.diagnosticWorkerVersion);
+      if (data?.assetDiagnostic) diagnostics?.assetFailure(data.assetDiagnostic);
+    } catch { /* Diagnostics must not interrupt a key exchange. */ }
+    if (data?.releaseKey === version && ports[0]) {
+      try { ports[0].postMessage({ key, split: release.split }); }
+      catch (error) {
+        try { diagnostics?.assetFailure({ failure: 'key-transfer', assetPath: data.assetPath,
+          releaseVersion: version, workerVersion: data.workerVersion, sourceFile: 'loader.js' }, error); } catch {}
+        throw error;
+      }
+    } else if (data?.releaseKey && ports[0]) {
+      try { diagnostics?.assetFailure({ failure: 'release-mismatch', assetPath: data.assetPath,
+        releaseVersion: data.releaseKey, workerVersion: data.workerVersion, sourceFile: 'loader.js' }); } catch {}
+    }
   });
   const registration = await retry(() => navigator.serviceWorker.register('./worker.js'));
   // A returning player's previous worker may not read this package, so wait for any replacement.
@@ -206,6 +220,8 @@ async function loadSoccer() {
   if (!navigator.serviceWorker.controller) {
     await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
   }
+  try { navigator.serviceWorker.controller.postMessage({ diagnosticWorkerVersion: true }); }
+  catch { /* Older workers identify themselves during the key exchange when supported. */ }
 
   caches.delete('UnityCache_GameLab_Miso Ball').catch(() => {});
   document.title = 'Miso Ball';
