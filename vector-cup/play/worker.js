@@ -1,6 +1,6 @@
 const prefix = new URL('runtime/', self.registration.scope).pathname;
 // The packager stamps the exact worker source, independently of the page's release.
-const workerStamp = '9bafdf9f5153245517b50a37dc5f89fc';
+const workerStamp = 'b87737c70037b2af6b7ce03ad51de836';
 const isVersion = value => typeof value === 'string' && /^[a-f0-9]{32}(?![\s\S])/.test(value);
 const workerVersion = isVersion(workerStamp) ? workerStamp : undefined;
 
@@ -10,11 +10,9 @@ function safeAssetPath(path) {
     !path.split('/').some(part => part === '.' || part === '..') ? path : undefined;
 }
 
-let publishedLookup, publishedLookupAt = 0;
+let publishedLookup;
 function publishedVersion() {
-  const now = Date.now();
-  if (publishedLookup && now - publishedLookupAt < 5000) return publishedLookup;
-  publishedLookupAt = now;
+  if (publishedLookup) return publishedLookup;
   const abort = new AbortController();
   let timer;
   publishedLookup = Promise.race([
@@ -26,21 +24,21 @@ function publishedVersion() {
       } catch { return undefined; }
     })(),
     new Promise(resolve => { timer = setTimeout(() => { abort.abort(); resolve(undefined); }, 1500); }),
-  ]).finally(() => clearTimeout(timer));
+  ]).finally(() => { clearTimeout(timer); publishedLookup = undefined; });
   return publishedLookup;
 }
 
 // Report only fixed technical fields. Never include exception text, full URLs or the key.
 function assetReporter(event, releaseVersion, assetPath) {
   let pending;
-  return (failure, { httpStatus, retryCount, part } = {}) => {
+  return (failure, { httpStatus, retryCount, part, published } = {}) => {
     if (pending || event.request.signal?.aborted) return pending;
     const occurredAt = Date.now();
     pending = (async () => {
       const client = await self.clients.get(event.clientId);
       if (!client) return;
       client.postMessage({ assetDiagnostic: {
-        occurredAt, releaseVersion, publishedVersion: await publishedVersion(), workerVersion,
+        occurredAt, releaseVersion, publishedVersion: published ?? await publishedVersion(), workerVersion,
         failure, assetPath, httpStatus, retryCount,
         part: Number.isInteger(part) && part >= 0 && part <= 10000 ? part : undefined, sourceFile: 'worker.js',
       } });
@@ -54,6 +52,10 @@ function assetReporter(event, releaseVersion, assetPath) {
 
 function assetError(failure, details = {}) {
   return Object.assign(new Error(failure), { failure, ...details });
+}
+function outdatedRelease(error, published) {
+  return assetError('release-mismatch', { status: 409, httpStatus: error.httpStatus,
+    retryCount: error.retryCount, published });
 }
 const contentTypes = {
   js: 'application/javascript',
@@ -70,15 +72,36 @@ const contentTypes = {
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
 
-// The page holds the release key and the list of files the packager split into parts.
-async function releaseAccess(clientId, version, assetPath) {
+// Each unlocked page seeds its own release. Keep only a bounded, in-memory cache
+// of non-extractable keys so a suspended page does not have to answer every read.
+const releaseCache = new Map();
+const releaseCacheLimit = 32;
+function rememberRelease(clientId, version, task) {
+  const entry = { version, task };
+  releaseCache.delete(clientId);
+  releaseCache.set(clientId, entry);
+  while (releaseCache.size > releaseCacheLimit) releaseCache.delete(releaseCache.keys().next().value);
+  task.catch(() => { if (releaseCache.get(clientId) === entry) releaseCache.delete(clientId); });
+  return task;
+}
+
+async function importRelease(data) {
+  if (!(data?.keyBytes instanceof ArrayBuffer) || data.keyBytes.byteLength !== 32 ||
+      !data.split || typeof data.split !== 'object') throw assetError('key-transfer');
+  try {
+    const key = await crypto.subtle.importKey('raw', data.keyBytes, 'AES-GCM', false, ['decrypt']);
+    return { key, split: data.split };
+  } catch { throw assetError('key-transfer'); }
+}
+
+async function requestRelease(clientId, version, assetPath) {
   const client = await self.clients.get(clientId);
   if (!client) throw assetError('client-unavailable');
   const channel = new MessageChannel();
   let timeout;
   try {
     return await new Promise((resolve, reject) => {
-      timeout = setTimeout(() => reject(assetError('key-timeout')), 3000);
+      timeout = setTimeout(() => reject(assetError('key-timeout')), 12000);
       channel.port1.onmessage = event => {
         if (!event.data) reject(assetError('key-transfer'));
         else resolve(event.data);
@@ -93,24 +116,55 @@ async function releaseAccess(clientId, version, assetPath) {
   }
 }
 
-// GitHub Pages occasionally answers 503 or drops a transfer. Any failed request stops the game from starting,
-// so try each again for up to half a minute.
-const retryDelays = [500, 1000, 2000, 4000, 8000, 15000];
+function releaseAccess(clientId, version, assetPath) {
+  const entry = releaseCache.get(clientId);
+  if (entry?.version === version) {
+    releaseCache.delete(clientId);
+    releaseCache.set(clientId, entry);
+    return entry.task;
+  }
+  return rememberRelease(clientId, version, requestRelease(clientId, version, assetPath).then(importRelease));
+}
 
-async function download(url, signal) {
+// GitHub Pages occasionally answers 503 or drops a transfer. Retry temporary
+// failures, and abort a stalled response without penalizing slow downloads that
+// continue to make progress.
+const retryDelays = [500, 1000, 2000, 4000, 8000, 15000];
+const downloadIdleMs = 15000;
+
+async function download(url, signal, cache) {
+  let stalls = 0;
   for (let attempt = 0; ; attempt++) {
     if (signal?.aborted) throw signal.reason;
     let status = 503, httpStatus = 0, failure = 'download-network';
+    const abort = new AbortController();
+    const onAbort = () => abort.abort(signal.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    let timer;
+    function progress() {
+      clearTimeout(timer);
+      timer = setTimeout(() => { stalls++; abort.abort(); }, downloadIdleMs);
+    }
     try {
-      const response = await fetch(url, { signal });
+      progress();
+      const response = await fetch(url, { signal: abort.signal, cache });
       httpStatus = response.status;
-      if (response.ok) return { bytes: await response.arrayBuffer(), httpStatus, retryCount: attempt };
+      if (response.ok) {
+        progress();
+        const body = response.body?.pipeThrough(new TransformStream({
+          transform(chunk, controller) { progress(); controller.enqueue(chunk); },
+        }));
+        const bytes = await (body ? new Response(body) : response).arrayBuffer();
+        return { bytes, httpStatus, retryCount: attempt };
+      }
       status = response.status;
       failure = 'download-http';
+      response.body?.cancel().catch(() => {});
     } catch { } // A dropped connection, including a failure while reading a successful response.
+    finally { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); }
     if (signal?.aborted) throw signal.reason;
     const temporary = status >= 500 || status === 429 || status === 408;
-    if (!temporary || attempt === retryDelays.length) throw assetError(failure, { status, httpStatus, retryCount: attempt });
+    if (!temporary || stalls >= 2 || attempt === retryDelays.length) throw assetError(failure, { status, httpStatus, retryCount: attempt });
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         signal?.removeEventListener('abort', abort);
@@ -188,6 +242,21 @@ async function takeStartupPrefetch(clientId, asset, signal) {
 }
 
 self.addEventListener('message', event => {
+  const seed = event.data?.releaseAccess;
+  if (seed && event.source?.id && isVersion(seed.version)) {
+    const clientId = event.source.id;
+    const port = event.ports[0];
+    const task = rememberRelease(clientId, seed.version, importRelease(seed));
+    event.waitUntil(task.then(async () => {
+      port?.postMessage({ ready: true });
+      // Crash/close may bypass pagehide. Prune dead clients opportunistically on
+      // the next startup, and cap the cache even if the client list is stale.
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const live = new Set(clients.map(client => client.id));
+      for (const id of releaseCache.keys()) if (id !== clientId && !live.has(id)) releaseCache.delete(id);
+    }, () => port?.postMessage({ ready: false })).catch(() => {}).finally(() => port?.close()));
+    return;
+  }
   if (event.data?.diagnosticWorkerVersion === true) {
     try { event.source?.postMessage({ diagnosticWorkerVersion: workerVersion }); } catch { }
     return;
@@ -273,7 +342,7 @@ async function serveMedia(request, headers, bytes, chunkBytes, open, report) {
 
 // Decompression can fail while the browser consumes a response, after respondWith
 // has returned. Observe the stream without buffering the decoded asset.
-function observeDecompression(stream, report) {
+function observeDecompression(stream, report, stop) {
   const reader = stream.getReader();
   let cancelled = false;
   return new ReadableStream({
@@ -296,6 +365,7 @@ function observeDecompression(stream, report) {
     },
     async cancel(reason) {
       cancelled = true;
+      stop(reason);
       try { await reader.cancel(reason); } finally { reader.releaseLock(); }
     },
   }, { highWaterMark: 0 });
@@ -318,27 +388,60 @@ async function serve(event, requestPath) {
   }
   const report = assetReporter(event, version, safeAssetPath(path));
   try {
-    const access = await releaseAccess(clientId, version, safeAssetPath(path));
+    let access;
+    try { access = await releaseAccess(clientId, version, safeAssetPath(path)); }
+    catch (error) {
+      const published = await publishedVersion();
+      if (published && published !== version) throw outdatedRelease(error, published);
+      error.published = published;
+      throw error;
+    }
     const { parts = 1, bytes, chunkBytes } = access.split[path] ?? {};
     const multipart = chunkBytes || parts > 1;
     let singlePartDownload;
     async function open(part, signal) {
-      let httpStatus, retryCount;
-      try {
-        const asset = new URL('encrypted/' + encodedPath + '.enc' + (multipart ? '.' + part : ''), self.registration.scope);
-        asset.searchParams.set('v', version);
-        const downloaded = chunkBytes || multipart
-          ? await download(asset, signal) : await takeStartupPrefetch(clientId, asset, signal);
-        ({ httpStatus, retryCount } = downloaded);
-        if (!multipart) singlePartDownload = { httpStatus, retryCount, part };
+      const asset = new URL('encrypted/' + encodedPath + '.enc' + (multipart ? '.' + part : ''), self.registration.scope);
+      asset.searchParams.set('v', version);
+      async function read(retryCount = 0, fresh = false) {
+        let downloaded;
+        try {
+          downloaded = fresh || multipart ? await download(asset, signal, fresh ? 'reload' : undefined)
+            : await takeStartupPrefetch(clientId, asset, signal);
+        } catch (error) {
+          if (error?.retryCount !== undefined) error.retryCount += retryCount;
+          throw error;
+        }
+        const details = { httpStatus: downloaded.httpStatus, retryCount: downloaded.retryCount + retryCount, part };
+        if (!multipart) singlePartDownload = details;
         const sealed = new Uint8Array(downloaded.bytes);
         const name = multipart ? `${path}#${part}/${parts}` : path;
         try {
           return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData: new TextEncoder().encode(name) },
             access.key, sealed.subarray(12)));
-        } catch { throw assetError('decrypt', { httpStatus, retryCount }); }
+        } catch { throw assetError('decrypt', details); }
+      }
+      const possiblyReplaced = error => error?.failure === 'decrypt' || error?.status === 404;
+      try {
+        try { return await read(); }
+        catch (error) {
+          if (signal?.aborted || !possiblyReplaced(error)) throw error;
+          let published = await publishedVersion();
+          if (published && published !== version) throw outdatedRelease(error, published);
+          // A temporary missing or corrupt ciphertext can recover when the
+          // requested release is still current. Bypass the HTTP cache once.
+          if (published !== version) throw error;
+          try { return await read((error.retryCount ?? 0) + 1, true); }
+          catch (retryError) {
+            if (signal?.aborted || !possiblyReplaced(retryError)) throw retryError;
+            published = await publishedVersion();
+            if (published && published !== version) throw outdatedRelease(retryError, published);
+            retryError.published = published;
+            throw retryError;
+          }
+        }
       } catch (error) {
-        if (!signal?.aborted) report(error?.failure ?? 'unknown', { httpStatus: error?.httpStatus, retryCount: error?.retryCount, part });
+        if (!signal?.aborted) report(error?.failure ?? 'unknown', { httpStatus: error?.httpStatus,
+          retryCount: error?.retryCount, part, published: error?.published });
         throw error;
       }
     }
@@ -347,26 +450,37 @@ async function serve(event, requestPath) {
     if (chunkBytes) return await serveMedia(request, headers, bytes, chunkBytes, open, report);
 
     // Hold one or two parts in memory, never the whole file.
-    let next = 1;
-    const first = await open(0);
-    const packed = new ReadableStream({
-      start(controller) {
-        controller.enqueue(first);
-        if (parts === 1) controller.close();
-      },
-      async pull(controller) {
-        controller.enqueue(await open(next++));
-        if (next === parts) controller.close();
-      },
-    });
-    // Unity reads into one buffer of this size. Without it, Unity collects pieces and then copies them all.
-    if (bytes) headers['Content-Length'] = bytes;
-    let decoded;
-    try { decoded = packed.pipeThrough(new DecompressionStream('gzip')); }
-    catch (error) { report('decompress', singlePartDownload); throw error; }
-    return new Response(observeDecompression(decoded, failure => report(failure, singlePartDownload)), { headers });
+    const abort = new AbortController();
+    const onAbort = () => abort.abort(request.signal.reason);
+    request.signal.addEventListener('abort', onAbort, { once: true });
+    if (request.signal.aborted) onAbort();
+    const cleanup = () => request.signal.removeEventListener('abort', onAbort);
+    try {
+      // Send headers before waiting on downloads. Chromium otherwise keeps the
+      // worker's fetch alive when the page aborts before the first byte arrives.
+      let next = 0;
+      const packed = new ReadableStream({
+        async pull(controller) {
+          try {
+            controller.enqueue(await open(next++, abort.signal));
+            if (next === parts) { cleanup(); controller.close(); }
+          } catch (error) {
+            cleanup();
+            controller.error(error);
+          }
+        },
+        cancel(reason) { cleanup(); abort.abort(reason); },
+      });
+      // Unity reads into one buffer of this size. Without it, Unity collects pieces and then copies them all.
+      if (bytes) headers['Content-Length'] = bytes;
+      let decoded;
+      try { decoded = packed.pipeThrough(new DecompressionStream('gzip')); }
+      catch (error) { report('decompress', singlePartDownload); abort.abort(); throw error; }
+      return new Response(observeDecompression(decoded, failure => report(failure, singlePartDownload), reason => abort.abort(reason)), { headers });
+    } catch (error) { cleanup(); throw error; }
   } catch (error) {
-    report(error?.failure ?? 'unknown', { httpStatus: error?.httpStatus, retryCount: error?.retryCount });
+    report(error?.failure ?? 'unknown', { httpStatus: error?.httpStatus,
+      retryCount: error?.retryCount, published: error?.published });
     return new Response(null, { status: error?.status ?? 404 });
   }
 }

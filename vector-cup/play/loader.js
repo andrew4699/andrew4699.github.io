@@ -148,28 +148,125 @@ async function retry(operation) {
   }
 }
 
+function reloadButton() {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = 'Reload game';
+  button.addEventListener('click', () => location.reload());
+  return button;
+}
+
+function showRecovery(outdated = false, startup = true) {
+  const existing = document.getElementById('release-recovery');
+  if (existing && !startup) return;
+  existing?.remove();
+  document.title = 'Miso Ball';
+  const panel = document.createElement(startup ? 'section' : 'aside');
+  panel.id = 'release-recovery';
+  panel.className = startup ? 'release-recovery' : 'release-recovery release-update';
+  panel.setAttribute('role', startup ? 'alert' : 'status');
+  const title = document.createElement('h2');
+  title.textContent = outdated ? 'A new version is available' : 'Miso Ball could not load';
+  const detail = document.createElement('p');
+  detail.textContent = outdated ? 'Reload the game to get the latest version.' : 'Check your connection and reload the game.';
+  panel.append(title, detail, reloadButton());
+  if (startup) document.querySelector('#game').replaceChildren(panel);
+  else document.body.append(panel);
+}
+
+async function within(promise, ms, message) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+async function readRelease() {
+  return retry(async () => {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 10000);
+    try {
+      const response = await fetch('./release.json', { cache: 'no-store', signal: abort.signal });
+      if (!response.ok) throw new Error('The release could not be downloaded.');
+      return await response.json();
+    } finally { clearTimeout(timer); }
+  });
+}
+
+function waitFor(target, event, ready) {
+  if (ready()) return Promise.resolve();
+  let check;
+  return within(new Promise(resolve => {
+    check = () => { if (ready()) resolve(); };
+    target.addEventListener(event, check);
+  }), 12000, 'The game worker did not start.').finally(() => target.removeEventListener(event, check));
+}
+
+async function activeWorker() {
+  const workers = navigator.serviceWorker;
+  let registration = await within(workers.getRegistration(), 12000, 'The game worker could not be found.');
+  if (!registration || registration.scope !== new URL('./', location.href).href) {
+    registration = await retry(() => within(workers.register('./worker.js'), 12000, 'The game worker could not be installed.'));
+  }
+  // A worker already installed by a previous visit can still be used when the
+  // update request fails. Its release-key acknowledgement verifies the protocol.
+  try { await within(registration.update(), 12000, 'The game worker could not be updated.'); }
+  catch (error) { if (!registration.active && !registration.installing && !registration.waiting) throw error; }
+  const latest = registration.installing ?? registration.waiting;
+  if (latest) {
+    try { await waitFor(latest, 'statechange', () => latest.state === 'activated' || latest.state === 'redundant'); }
+    catch (error) { if (!workers.controller) throw error; }
+  }
+  await waitFor(workers, 'controllerchange', () => Boolean(workers.controller));
+  return workers.controller;
+}
+
+async function seedRelease(worker, access) {
+  const channel = new MessageChannel();
+  try {
+    await within(new Promise((resolve, reject) => {
+      channel.port1.onmessage = event => {
+        if (event.data?.ready === true) resolve();
+        else reject(new Error('The game worker could not read the release.'));
+      };
+      channel.port1.onmessageerror = () => reject(new Error('The game worker could not read the release.'));
+      worker.postMessage({ releaseAccess: access }, [channel.port2]);
+    }), 12000, 'The game worker did not accept the release.');
+  } finally { channel.port1.close(); }
+}
+
 async function loadSoccer() {
   const url = new URL(location.href);
   const fragment = new URLSearchParams(url.hash.slice(1));
   const variant = url.searchParams.get('variant');
-  const password = fragment.get('unlock') ?? url.searchParams.get('password') ?? (variant && passwordFromVariant(variant));
+  let password;
+  try { password = fragment.get('unlock') ?? url.searchParams.get('password') ?? (variant && passwordFromVariant(variant)); }
+  catch { return; }
   if (!password) return;
 
-  const { version, manifest } = await retry(async () => {
-    const response = await fetch('./release.json', { cache: 'no-store' });
-    if (!response.ok) throw new Error('The release could not be read.');
-    return response.json();
-  });
+  const { version, manifest } = await readRelease();
   const text = new TextEncoder();
-  const salt = Uint8Array.from(version.match(/../g), pair => parseInt(pair, 16));
-  const material = await crypto.subtle.importKey('raw', text.encode(password), 'PBKDF2', false, ['deriveKey']);
-  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600000 }, material,
-    { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
-  const sealed = Uint8Array.from(atob(manifest), char => char.charCodeAt(0));
-  const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData: text.encode('manifest') }, key, sealed.subarray(12));
-  const release = JSON.parse(new TextDecoder().decode(decrypted));
+  let keyBytes, release;
+  try {
+    const salt = Uint8Array.from(version.match(/../g), pair => parseInt(pair, 16));
+    const material = await crypto.subtle.importKey('raw', text.encode(password), 'PBKDF2', false, ['deriveBits']);
+    keyBytes = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600000 }, material, 256);
+    const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
+    const sealed = Uint8Array.from(atob(manifest), char => char.charCodeAt(0));
+    const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData: text.encode('manifest') }, key, sealed.subarray(12));
+    release = JSON.parse(new TextDecoder().decode(decrypted));
+  } catch { return; }
   // The manifest is authenticated; invalid links and failed unlocks never start reporting.
   const diagnostics = window.soccerDiagnostics;
+  const access = { version, keyBytes, split: release.split };
+  let outdated = false, startupFailed = false;
+  window.soccerShowRecovery = () => {
+    startupFailed = true;
+    window.soccerLoadingPresented?.();
+    showRecovery(outdated);
+  };
 
   // The release key stays in the fragment. Unity reads the release backend from the page rather than
   // the address, so links stay short and never pin a stale server. `?backend=` remains a manual override.
@@ -197,8 +294,15 @@ async function loadSoccer() {
       diagnostics?.workerVersion(data?.workerVersion ?? data?.diagnosticWorkerVersion);
       if (data?.assetDiagnostic) diagnostics?.assetFailure(data.assetDiagnostic);
     } catch { /* Diagnostics must not interrupt a key exchange. */ }
+    const published = data?.assetDiagnostic?.publishedVersion;
+    if (data?.assetDiagnostic?.releaseVersion === version && published && published !== version) {
+      outdated = true;
+      showRecovery(true, startupFailed);
+    }
     if (data?.releaseKey === version && ports[0]) {
-      try { ports[0].postMessage({ key, split: release.split }); }
+      // Safari cannot clone a CryptoKey from a page to its service worker.
+      // Byte buffers clone normally; the worker imports its own non-extractable key.
+      try { ports[0].postMessage(access); }
       catch (error) {
         try { diagnostics?.assetFailure({ failure: 'key-transfer', assetPath: data.assetPath,
           releaseVersion: version, workerVersion: data.workerVersion, sourceFile: 'loader.js' }, error); } catch {}
@@ -207,20 +311,16 @@ async function loadSoccer() {
     } else if (data?.releaseKey && ports[0]) {
       try { diagnostics?.assetFailure({ failure: 'release-mismatch', assetPath: data.assetPath,
         releaseVersion: data.releaseKey, workerVersion: data.workerVersion, sourceFile: 'loader.js' }); } catch {}
+      try { ports[0].postMessage(null); } catch {}
     }
   });
-  const registration = await retry(() => navigator.serviceWorker.register('./worker.js'));
-  // A returning player's previous worker may not read this package, so wait for any replacement.
-  await retry(() => registration.update());
-  const latest = registration.installing ?? registration.waiting ?? registration.active;
-  while (latest && latest.state !== 'activated' && latest.state !== 'redundant') {
-    await new Promise(resolve => latest.addEventListener('statechange', resolve, { once: true }));
-  }
-  await navigator.serviceWorker.ready;
-  if (!navigator.serviceWorker.controller) {
-    await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
-  }
-  try { navigator.serviceWorker.controller.postMessage({ diagnosticWorkerVersion: true }); }
+  const worker = await activeWorker();
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    const controller = navigator.serviceWorker.controller;
+    if (controller) seedRelease(controller, access).catch(() => {});
+  });
+  await seedRelease(worker, access);
+  try { worker.postMessage({ diagnosticWorkerVersion: true }); }
   catch { /* Older workers identify themselves during the key exchange when supported. */ }
 
   caches.delete('UnityCache_GameLab_Miso Ball').catch(() => {});
@@ -298,9 +398,13 @@ async function loadSoccer() {
     try { shaderWarmup?.cancel(); } catch { }
     stopCanvasWatch?.();
     splash.close();
-    screen.textContent = error.message || 'Miso Ball could not start.';
+    window.soccerShowRecovery();
   }
 }
 
 // Invalid links keep the same 404 surface as the previous release.
-loadSoccer().catch(error => window.soccerDiagnostics?.failUnity(undefined, error));
+loadSoccer().catch(error => {
+  window.soccerDiagnostics?.failUnity(undefined, error);
+  if (window.soccerShowRecovery) window.soccerShowRecovery();
+  else showRecovery();
+});

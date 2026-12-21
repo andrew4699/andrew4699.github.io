@@ -3,9 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="referrer" content="no-referrer">
   <title>404 · Page not found</title>
-  <link rel="icon" href="data:,">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icon-180.png">
+  <!-- The manifest leaves start_url unset so installed shortcuts retain the release unlock URL. -->
+  <link rel="manifest" href="./manifest.webmanifest">
   <style>
     html { color-scheme: light dark; font: 1rem system-ui, sans-serif; }
     body { margin: 0; }
@@ -30,6 +34,28 @@
     .loading-label span { grid-area: 1 / 1; }
     .loading-yarn { width: calc(128 * var(--loading-pixel)); aspect-ratio: 1; overflow: hidden; }
     .loading-yarn img { display: block; width: 618.75%; max-width: none; will-change: transform; }
+    .release-recovery {
+      box-sizing: border-box;
+      max-width: min(28rem, calc(100vw - 2rem));
+      padding: 1.5rem 1.75rem;
+      border: 1px solid #64574b;
+      border-radius: .6rem;
+      background: #211d1b;
+      color: #f5efe8;
+      text-align: left;
+      font: 1rem/1.45 system-ui, sans-serif;
+    }
+    .release-recovery h2 { margin: 0; font-size: 1.4rem; }
+    .release-recovery p { margin: .6rem 0 1.2rem; color: #dfd4c7; }
+    .release-recovery button {
+      padding: .65rem 1.2rem; border: 0; border-radius: .3rem;
+      background: #d6b777; color: #211d1b; font: 600 1rem system-ui, sans-serif; cursor: pointer;
+    }
+    .release-recovery button:focus-visible { outline: 2px solid white; outline-offset: 3px; }
+    .release-update {
+      position: fixed; right: max(1rem, env(safe-area-inset-right)); bottom: max(1rem, env(safe-area-inset-bottom));
+      z-index: 4; box-shadow: 0 6px 24px #0008;
+    }
   </style>
   <script src="./mobile.js" defer></script>
   <script src="./diagnostics.js" defer></script>

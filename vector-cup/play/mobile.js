@@ -1,6 +1,8 @@
 // Shared by the unlocked release and Unity's local WebGL template.
 function installMobileViewport() {
   // iPadOS can advertise a desktop Mac. Touch alone also includes Windows laptops.
+  const iphone = /iPhone|iPod/i.test(navigator.userAgent);
+  const chrome = /CriOS\//i.test(navigator.userAgent);
   const mobile = navigator.userAgentData?.mobile || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
     || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const root = document.documentElement;
@@ -12,6 +14,14 @@ function installMobileViewport() {
   viewport.name = 'viewport';
   viewport.content = 'width=device-width, initial-scale=1, viewport-fit=contain';
   if (!viewport.isConnected) document.head.append(viewport);
+  if (iphone) {
+    // Older iOS versions use this tag to open the saved page as a web app.
+    // Keep the current URL as the launch URL, including the release unlock fragment.
+    const capable = document.querySelector('meta[name="apple-mobile-web-app-capable"]') ?? document.createElement('meta');
+    capable.name = 'apple-mobile-web-app-capable';
+    capable.content = 'yes';
+    if (!capable.isConnected) document.head.append(capable);
+  }
   const style = document.createElement('style');
   style.textContent = `
     html, body { margin: 0; overflow: hidden; overscroll-behavior: none; background: #171514; }
@@ -52,6 +62,41 @@ function installMobileViewport() {
     }
     .soccer-mobile-gamma #soccer-fullscreen:active span { background: #226179f0; }
     #soccer-fullscreen svg { width: calc(19 * var(--hud-pixel)); height: calc(19 * var(--hud-pixel)); }
+    #soccer-install-guide {
+      position: absolute; inset: 0; display: grid; place-items: center; box-sizing: border-box;
+      padding: 8px; pointer-events: auto; background: #100e0cbd;
+      color: #fffaf5; text-align: left; font: 500 14px/1.4 system-ui, sans-serif;
+      font-size: clamp(13px, calc(14 * var(--hud-pixel)), 16px);
+    }
+    #soccer-install-guide[hidden] { display: none; }
+    #soccer-install-guide section {
+      box-sizing: border-box; width: min(100%, 620px); max-height: 100%; overflow: auto;
+      padding: clamp(8px, calc(12 * var(--hud-pixel)), 15px); border: 1px solid #a68e75; border-radius: 14px;
+      background: #29231f; box-shadow: 0 8px 32px #0008;
+    }
+    #soccer-install-guide h2 { margin: 0 0 4px; font-size: 1.4em; line-height: 1.15; }
+    #soccer-install-guide p { margin: 0; color: #d6ccc4; }
+    #soccer-install-guide ol {
+      counter-reset: install-step; list-style: none; margin: 8px 0; padding: 0;
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+    }
+    #soccer-install-guide li {
+      counter-increment: install-step; min-width: 0; padding: 5px; border-radius: 8px;
+      background: #191715; text-align: left; font-size: 0.92em; line-height: 1.28;
+    }
+    #soccer-install-guide li img {
+      display: block; width: 100%; aspect-ratio: 512 / 232; height: auto;
+      max-height: min(100px, calc(var(--soccer-view-height) * 0.31)); object-fit: contain;
+      border-radius: 5px; margin-bottom: 4px;
+    }
+    #soccer-install-guide li p { color: #fffaf5; }
+    #soccer-install-guide li p::before { content: counter(install-step) '. '; font-weight: 700; }
+    #soccer-install-guide footer { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+    #soccer-install-guide footer small { display: block; margin-top: 2px; font-size: 0.87em; }
+    #soccer-install-guide button {
+      flex: none; padding: 8px 20px; border: 0; border-radius: 6px;
+      background: #ff9e39; color: #211911; font: inherit; font-weight: 700; cursor: pointer;
+    }
   `;
   document.head.append(style);
 
@@ -165,6 +210,29 @@ function installMobileViewport() {
     <path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/>
   </svg></span>`;
   layer.append(button);
+  const guide = document.createElement('div');
+  guide.id = 'soccer-install-guide';
+  guide.hidden = true;
+  const browser = chrome ? 'chrome' : 'safari';
+  // Safari crops were captured in our iOS 26.3 simulator. Chrome controls come
+  // from https://support.everyset.com/hc/en-us/articles/18639768704783 (Dec 2026).
+  // The final confirmation is the shared iOS system dialog with our touch icon.
+  guide.innerHTML = `<section role="dialog" aria-modal="true" aria-labelledby="soccer-install-title">
+    <h2 id="soccer-install-title">Play fullscreen on iPhone</h2>
+    <ol>
+      <li><img alt="" data-src="./install-guide/${browser}-share.webp">
+        <p>${chrome ? 'Tap <strong>Share</strong> in the address bar.' : 'Tap <strong>…</strong>, then <strong>Share</strong> (or Share directly).'}</p></li>
+      <li><img alt="" data-src="./install-guide/${browser}-home.webp">
+        <p>Tap <strong>View More</strong>, then <strong>Add to Home Screen</strong>.</p></li>
+      <li><img alt="" data-src="./install-guide/confirm.webp">
+        <p>Keep <strong>Open as Web App</strong> on if shown, then tap <strong>Add</strong>.</p></li>
+    </ol>
+    <footer>
+      <p>Open <strong>Miso Ball</strong> from your Home Screen.<small>${chrome ? 'If the option is missing, open the game link in Safari.' : 'If the option is missing, scroll down or tap Edit Actions.'}</small></p>
+      <button type="button">Done</button>
+    </footer>
+  </section>`;
+  layer.append(guide);
   document.body.append(layer);
   window.soccerFullscreenButtonVisible = () => !button.hidden && button.isConnected;
 
@@ -172,6 +240,27 @@ function installMobileViewport() {
   const installed = () => matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches || navigator.standalone;
   const request = () => root.requestFullscreen ?? root.webkitRequestFullscreen;
   const supported = () => request() && (document.fullscreenEnabled ?? document.webkitFullscreenEnabled) !== false;
+  const installGuide = () => iphone && !supported();
+  function hideGuide() {
+    if (guide.hidden) return;
+    guide.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+    if (!button.hidden) button.focus({ preventScroll: true });
+  }
+  const done = guide.querySelector('button');
+  done.addEventListener('click', hideGuide);
+  guide.addEventListener('click', event => {
+    event.stopPropagation();
+    if (event.target === guide) hideGuide();
+  });
+  guide.addEventListener('keydown', event => {
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      hideGuide();
+    }
+    if (event.key === 'Tab') event.preventDefault();
+  });
   let pending = false;
   async function lockLandscape() {
     try {
@@ -180,7 +269,16 @@ function installMobileViewport() {
   }
   function changed() {
     viewportChanged();
-    button.hidden = !supported() || Boolean(fullscreen()) || installed();
+    button.hidden = (!supported() && !installGuide()) || Boolean(fullscreen()) || installed();
+    if (button.hidden || !installGuide()) hideGuide();
+    button.setAttribute('aria-label', installGuide() ? 'Play fullscreen from Home Screen' : 'Enter fullscreen');
+    if (installGuide()) {
+      button.setAttribute('aria-haspopup', 'dialog');
+      button.setAttribute('aria-expanded', String(!guide.hidden));
+    } else {
+      button.removeAttribute('aria-haspopup');
+      button.removeAttribute('aria-expanded');
+    }
     if (fullscreen() || installed()) lockLandscape();
   }
   document.addEventListener('fullscreenchange', changed);
@@ -191,6 +289,16 @@ function installMobileViewport() {
   button.addEventListener('click', async event => {
     event.stopPropagation();
     if (!event.isTrusted || pending || button.hidden || navigator.userActivation?.isActive === false) return;
+    if (installGuide()) {
+      for (const img of guide.querySelectorAll('img[data-src]')) {
+        img.src = img.dataset.src;
+        img.removeAttribute('data-src');
+      }
+      guide.hidden = false;
+      button.setAttribute('aria-expanded', 'true');
+      done.focus({ preventScroll: true });
+      return;
+    }
     pending = true;
     try {
       if (root.requestFullscreen) await request().call(root, { navigationUI: 'hide' });
@@ -200,6 +308,7 @@ function installMobileViewport() {
   });
   for (const type of ['pointerdown', 'pointerup', 'touchstart', 'touchmove', 'touchend', 'touchcancel', 'mousedown', 'mouseup']) {
     button.addEventListener(type, event => event.stopPropagation());
+    guide.addEventListener(type, event => event.stopPropagation());
   }
 
   // The release loader removes the game contents on error. Remove the control at the same time.
