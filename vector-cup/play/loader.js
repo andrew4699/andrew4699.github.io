@@ -183,16 +183,160 @@ async function within(promise, ms, message) {
   } finally { clearTimeout(timer); }
 }
 
+const offlineScope = new URL('./', location.href);
+const offlineCachePrefix = `MisoOffline:${offlineScope.pathname}:`;
+const offlineIndex = offlineCachePrefix + 'index';
+const offlineMarker = new URL('offline-install', offlineScope).href;
+const releaseUrl = new URL('release.json', offlineScope).href;
+const offlineShell = [
+  'index.html', 'mobile.js', 'diagnostics.js', 'shader-warmup.js', 'loader.js',
+  'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png',
+  'install-guide/safari-share.webp', 'install-guide/safari-home.webp', 'install-guide/confirm.webp',
+  'install-guide/chrome-share.webp', 'install-guide/chrome-home.webp',
+];
+
+async function installedRelease() {
+  try {
+    const marker = await caches.match(offlineMarker, { cacheName: offlineIndex });
+    if (!marker) return;
+    const { version } = await marker.json();
+    if (!/^[a-f0-9]{32}$/.test(version)) return;
+    const cached = await caches.match(releaseUrl, { cacheName: offlineCachePrefix + version });
+    if (!cached) return;
+    const descriptor = await cached.json();
+    if (descriptor.version === version) return descriptor;
+  } catch { /* Storage can be unavailable or cleared by the phone. */ }
+}
+
+async function fetchRelease() {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 10000);
+  try {
+    const response = await fetch(releaseUrl, { cache: 'no-store', signal: abort.signal });
+    if (!response.ok) throw new Error('The release could not be downloaded.');
+    return await response.json();
+  } finally { clearTimeout(timer); }
+}
+
 async function readRelease() {
   return retry(async () => {
-    const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 10000);
-    try {
-      const response = await fetch('./release.json', { cache: 'no-store', signal: abort.signal });
-      if (!response.ok) throw new Error('The release could not be downloaded.');
-      return await response.json();
-    } finally { clearTimeout(timer); }
+    if (!navigator.onLine) {
+      const saved = await installedRelease();
+      if (saved) return { ...saved, offline: true };
+    }
+    try { return await fetchRelease(); }
+    catch (error) {
+      const saved = await installedRelease();
+      if (saved) return { ...saved, offline: true };
+      throw error;
+    }
   });
+}
+
+// Save the authenticated ciphertext parts, rather than Unity's decoded runtime
+// responses. A version becomes launchable only after its entire install is ready.
+async function downloadOfflineRelease(descriptor, release, key, progress) {
+  const { version, manifest } = descriptor;
+  async function checkPublished() {
+    const published = await fetchRelease();
+    if (published.version !== version || published.manifest !== manifest) {
+      throw new Error('The release changed during offline installation.');
+    }
+  }
+  await checkPublished();
+  const cache = await caches.open(offlineCachePrefix + version);
+  const parts = release.offlineAssets.flatMap(path => {
+    const info = release.split[path];
+    const count = info?.parts ?? 1;
+    const multipart = count > 1 || info?.chunkBytes;
+    return Array.from({ length: count }, (_, part) => ({
+      path, suffix: multipart ? '.' + part : '', name: multipart ? `${path}#${part}/${count}` : path,
+    }));
+  });
+  let complete = 0;
+  const total = parts.length + offlineShell.length + 1;
+  function advance() { progress(Math.floor(++complete * 100 / total)); }
+
+  for (const { path, suffix, name } of parts) {
+    const asset = new URL('encrypted/' + path.split('/').map(encodeURIComponent).join('/') + '.enc' + suffix, offlineScope);
+    asset.searchParams.set('v', version);
+    const previous = await cache.match(asset);
+    if (previous) {
+      previous.body?.cancel().catch(() => {});
+    } else {
+      const sealed = await retry(async () => {
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), 120000);
+        try {
+          const response = await fetch(asset, { cache: 'no-store', signal: abort.signal });
+          if (!response.ok) throw new Error('An offline asset could not be downloaded.');
+          return new Uint8Array(await response.arrayBuffer());
+        } finally { clearTimeout(timer); }
+      });
+      // Verify each part before storing it. A deployment can replace a file at
+      // its public URL even while an older version is still running.
+      await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12),
+        additionalData: new TextEncoder().encode(name) }, key, sealed.subarray(12));
+      await cache.put(asset, new Response(sealed));
+    }
+    advance();
+  }
+  // Fetch fresh app-shell files, including on a resumed install, and check that
+  // the release did not change while fetching them.
+  for (const path of offlineShell) {
+    const url = new URL(path, offlineScope);
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) throw new Error('An offline app file could not be downloaded.');
+    await cache.put(url, response);
+    advance();
+  }
+  await checkPublished();
+  await cache.put(releaseUrl, new Response(JSON.stringify({ version, manifest }), {
+    headers: { 'Content-Type': 'application/json' },
+  }));
+  const index = await caches.open(offlineIndex);
+  await index.put(offlineMarker, new Response(JSON.stringify({ version })));
+  advance();
+  // An unsuccessful update never reaches this point, so the previous complete
+  // version remains available for an offline launch.
+  // Without cross-tab locking, another tab could be installing a different
+  // version into one of these caches. Preserve its work in that case.
+  if (navigator.locks) {
+    try {
+      const previous = (await caches.keys()).filter(name => name.startsWith(offlineCachePrefix) &&
+        /^[a-f0-9]{32}$/.test(name.slice(offlineCachePrefix.length)) && name !== offlineCachePrefix + version);
+      await Promise.allSettled(previous.map(name => caches.delete(name)));
+    } catch { /* The complete install is usable even if cleanup fails. */ }
+  }
+}
+
+async function configureOfflineInstall(descriptor, release, key, offlineLaunch) {
+  if (!window.caches || !Array.isArray(release.offlineAssets) || !release.offlineAssets.length) return;
+  const saved = await installedRelease();
+  let status = saved?.version === descriptor.version ? 1 : 0;
+  let downloading = false;
+  window.soccerOfflineStatus = () => status;
+  window.soccerOfflineDownload = async () => {
+    if (downloading || status === 1 || offlineLaunch) return;
+    downloading = true;
+    status = 100;
+    try {
+      try { await navigator.storage?.persist?.(); } catch { /* Best-effort storage is still usable. */ }
+      const install = async () => {
+        if ((await installedRelease())?.version === descriptor.version) return;
+        await downloadOfflineRelease(descriptor, release, key, percent => { status = 100 + percent; });
+      };
+      // Serialize installs from multiple open tabs when the browser supports Web Locks.
+      if (navigator.locks) await navigator.locks.request(offlineIndex, install);
+      else await install();
+      status = 1;
+    } catch (error) {
+      console.warn('Offline download failed:', error?.message);
+      status = 2;
+    } finally { downloading = false; }
+  };
+  // Only users who explicitly installed offline files get subsequent automatic updates.
+  return !offlineLaunch && saved && saved.version !== descriptor.version ? window.soccerOfflineDownload : undefined;
 }
 
 function waitFor(target, event, ready) {
@@ -204,7 +348,7 @@ function waitFor(target, event, ready) {
   }), 12000, 'The game worker did not start.').finally(() => target.removeEventListener(event, check));
 }
 
-async function activeWorker() {
+async function activeWorker(offlineLaunch) {
   const workers = navigator.serviceWorker;
   let registration = await within(workers.getRegistration(), 12000, 'The game worker could not be found.');
   if (!registration || registration.scope !== new URL('./', location.href).href) {
@@ -212,7 +356,7 @@ async function activeWorker() {
   }
   // A worker already installed by a previous visit can still be used when the
   // update request fails. Its release-key acknowledgement verifies the protocol.
-  try { await within(registration.update(), 12000, 'The game worker could not be updated.'); }
+  try { if (!offlineLaunch) await within(registration.update(), 12000, 'The game worker could not be updated.'); }
   catch (error) { if (!registration.active && !registration.installing && !registration.waiting) throw error; }
   const latest = registration.installing ?? registration.waiting;
   if (latest) {
@@ -246,14 +390,14 @@ async function loadSoccer() {
   catch { return; }
   if (!password) return;
 
-  const { version, manifest } = await readRelease();
+  const { version, manifest, offline: offlineLaunch = false } = await readRelease();
   const text = new TextEncoder();
-  let keyBytes, release;
+  let keyBytes, key, release;
   try {
     const salt = Uint8Array.from(version.match(/../g), pair => parseInt(pair, 16));
     const material = await crypto.subtle.importKey('raw', text.encode(password), 'PBKDF2', false, ['deriveBits']);
     keyBytes = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600000 }, material, 256);
-    const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
+    key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
     const sealed = Uint8Array.from(atob(manifest), char => char.charCodeAt(0));
     const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData: text.encode('manifest') }, key, sealed.subarray(12));
     release = JSON.parse(new TextDecoder().decode(decrypted));
@@ -283,6 +427,7 @@ async function loadSoccer() {
   }
   window.soccerReleaseBackend = release.backend;
   window.soccerReleaseCommit = release.commitSha;
+  window.soccerOfflineLaunch = offlineLaunch;
   url.hash = new URLSearchParams({ unlock: password }).toString();
   history.replaceState(null, '', url);
   try { diagnostics?.start(url.searchParams.get('backend') ?? release.backend, release.commitSha ?? version, version); }
@@ -314,7 +459,7 @@ async function loadSoccer() {
       try { ports[0].postMessage(null); } catch {}
     }
   });
-  const worker = await activeWorker();
+  const worker = await activeWorker(offlineLaunch);
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     const controller = navigator.serviceWorker.controller;
     if (controller) seedRelease(controller, access).catch(() => {});
@@ -322,6 +467,7 @@ async function loadSoccer() {
   await seedRelease(worker, access);
   try { worker.postMessage({ diagnosticWorkerVersion: true }); }
   catch { /* Older workers identify themselves during the key exchange when supported. */ }
+  const updateOffline = await configureOfflineInstall({ version, manifest }, release, key, offlineLaunch);
 
   caches.delete('UnityCache_GameLab_Miso Ball').catch(() => {});
   document.title = 'Miso Ball';
@@ -329,7 +475,7 @@ async function loadSoccer() {
   const assetRoot = './runtime/' + version + '/';
   // The encrypted manifest lists only universally needed, small core packs.
   // The service worker fetches their ciphertext while Unity downloads its engine.
-  if (release.startupPrefetch?.length) {
+  if (!offlineLaunch && release.startupPrefetch?.length) {
     try {
       navigator.serviceWorker.controller.postMessage({ startupPrefetch: {
         version, paths: release.startupPrefetch
@@ -393,6 +539,7 @@ async function loadSoccer() {
       }
     });
     diagnostics?.stage('game-assets');
+    if (updateOffline) setTimeout(updateOffline, 5000);
   } catch (error) {
     diagnostics?.failUnity(undefined, error);
     try { shaderWarmup?.cancel(); } catch { }

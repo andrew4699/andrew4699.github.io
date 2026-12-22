@@ -1,8 +1,57 @@
 const prefix = new URL('runtime/', self.registration.scope).pathname;
+const offlineScope = new URL('./', self.registration.scope);
+const offlineCachePrefix = `MisoOffline:${offlineScope.pathname}:`;
 // The packager stamps the exact worker source, independently of the page's release.
-const workerStamp = 'b87737c70037b2af6b7ce03ad51de836';
+const workerStamp = '4b8ac20efd4a5b88492840aad13be75b';
 const isVersion = value => typeof value === 'string' && /^[a-f0-9]{32}(?![\s\S])/.test(value);
 const workerVersion = isVersion(workerStamp) ? workerStamp : undefined;
+
+async function offlineMatch(cacheName, url) {
+  // Looking up a named cache does not create it. Ordinary online sessions need
+  // no offline storage, and unavailable storage must not disrupt networking.
+  try { return await caches.match(url, { cacheName: offlineCachePrefix + cacheName }); }
+  catch { return undefined; }
+}
+
+async function installedShell(file) {
+  const marker = await offlineMatch('index', new URL('offline-install', offlineScope).href);
+  if (!marker) return undefined;
+  let version;
+  try { ({ version } = await marker.json()); } catch { return undefined; }
+  if (!isVersion(version)) return undefined;
+  return offlineMatch(version, new URL(file, offlineScope).href);
+}
+
+const shellFiles = new Set([
+  'index.html', 'mobile.js', 'diagnostics.js', 'shader-warmup.js', 'loader.js',
+  'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png',
+  'install-guide/chrome-home.webp', 'install-guide/chrome-share.webp',
+  'install-guide/confirm.webp', 'install-guide/safari-home.webp', 'install-guide/safari-share.webp',
+]);
+
+function shellFile(url, request) {
+  if (request.method !== 'GET' || !url.pathname.startsWith(offlineScope.pathname)) return undefined;
+  const file = url.pathname.slice(offlineScope.pathname.length);
+  if (request.mode === 'navigate') return file === '' || file === 'index.html' ? 'index.html' : undefined;
+  // Explicit installer downloads must get the new shell from the network, not
+  // accidentally add the previous version's fallback to a new installation.
+  if (url.search || request.cache === 'no-store') return undefined;
+  return shellFiles.has(file) ? file : undefined;
+}
+
+async function serveShell(request, file) {
+  let response, failed;
+  try { response = await fetch(request); }
+  catch (error) { failed = error; }
+  if (response && response.status < 500) return response;
+  const cached = await installedShell(file);
+  if (cached) {
+    response?.body?.cancel().catch(() => {});
+    return cached;
+  }
+  if (response) return response;
+  throw failed;
+}
 
 function safeAssetPath(path) {
   return typeof path === 'string' && path.length <= 192 &&
@@ -133,6 +182,17 @@ const retryDelays = [500, 1000, 2000, 4000, 8000, 15000];
 const downloadIdleMs = 15000;
 
 async function download(url, signal, cache) {
+  if (signal?.aborted) throw signal.reason;
+  const version = url.searchParams.get('v');
+  if (cache !== 'reload' && isVersion(version)) {
+    const response = await offlineMatch(version, url.href);
+    if (response?.ok) {
+      let bytes;
+      try { bytes = await response.arrayBuffer(); } catch { /* Fall back to the normal download. */ }
+      if (signal?.aborted) throw signal.reason;
+      if (bytes) return { bytes, httpStatus: response.status, retryCount: 0 };
+    }
+  }
   let stalls = 0;
   for (let attempt = 0; ; attempt++) {
     if (signal?.aborted) throw signal.reason;
@@ -487,7 +547,11 @@ async function serve(event, requestPath) {
 
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
-  if (url.origin === self.location.origin && url.pathname.startsWith(prefix)) {
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith(prefix)) {
     event.respondWith(serve(event, url.pathname.slice(prefix.length)));
+    return;
   }
+  const file = shellFile(url, event.request);
+  if (file) event.respondWith(serveShell(event.request, file));
 });
