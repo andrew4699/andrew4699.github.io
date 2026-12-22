@@ -5,9 +5,9 @@ const yarnFrameMs = [
   130, 170, 130, 130, 130, 130, 130, 130,
   130, 130, 130, 170, 130, 130,
 ];
-// On a long wait the yarn runs out, shot for shot as in SoccerLoadingScreen. After two rounds of play the ball
+// On a long wait the yarn runs out, shot for shot as in SoccerLoadingScreen. After four rounds of play the ball
 // unwinds, Miso looks at whoever is waiting, leaves, and comes back with another.
-const yarnRounds = 2, yarnStepMs = 150, yarnAway = 160;
+const yarnRounds = 4, yarnStepMs = 150, yarnAway = 160;
 const yarnRunsOut = [
   { hold: 400, frame: 12 }, { hold: 500, frame: 30 }, { hold: 500, frame: 31 }, { hold: 1000, frame: 32 },
   { hold: 2200, frame: 33, label: 'OUT OF YARN' },
