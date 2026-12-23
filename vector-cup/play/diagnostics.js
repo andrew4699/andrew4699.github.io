@@ -16,6 +16,7 @@
     'download-http', 'download-network', 'decrypt', 'decompress', 'stream', 'unity-asset-request', 'unknown']);
   const scripts = new Set(['loader.js', 'worker.js', 'diagnostics.js', 'mobile.js', 'shader-warmup.js']);
   const captured = new WeakSet();
+  const unityDownloads = new Map();
   let backend, build, platform, screen, startupId, startedAt, sequence = 0, currentStage = stages[0];
   let browserVersion, osVersion, releaseVersion, workerVersion;
   let active = false, terminal = false, sending = false, pending = false, retryDelay = 1000, timer, dropped = 0;
@@ -111,6 +112,17 @@
     const path = assetPath(value);
     return path?.startsWith('Build/') && path.endsWith('.js') ? path : undefined;
   }
+  function runtimeAssetPath(value) {
+    try {
+      const root = new URL(`./runtime/${releaseVersion}/`, window.location.href);
+      const url = new URL(value, window.location.href);
+      if (url.origin !== root.origin || !url.pathname.startsWith(root.pathname)) return undefined;
+      return assetPath(decodeURIComponent(url.pathname.slice(root.pathname.length)));
+    } catch { return undefined; }
+  }
+  function canTrackUnityDownload(path) {
+    return path?.startsWith('Build/') && (unityDownloads.has(path) || unityDownloads.size < 8);
+  }
   function sourceLocation(filename, line, column) {
     try {
       const base = new URL('./', window.location.href);
@@ -148,7 +160,11 @@
       retryCount: boundedInteger(detail.retryCount, 32) ? detail.retryCount : undefined,
       part: boundedInteger(detail.part, 10000) ? detail.part : undefined, sourceFile: sourceFile(detail.sourceFile),
       line: boundedInteger(detail.line, 100_000_000, 1) ? detail.line : undefined,
-      column: boundedInteger(detail.column, 100_000_000, 1) ? detail.column : undefined };
+      column: boundedInteger(detail.column, 100_000_000, 1) ? detail.column : undefined,
+      receivedBytes: boundedInteger(detail.receivedBytes, Number.MAX_SAFE_INTEGER) ? detail.receivedBytes : undefined,
+      expectedBytes: boundedInteger(detail.expectedBytes, Number.MAX_SAFE_INTEGER) ? detail.expectedBytes : undefined,
+      online: typeof detail.online === 'boolean' ? detail.online : undefined,
+      hidden: typeof detail.hidden === 'boolean' ? detail.hidden : undefined };
   }
   function contextSignature(context) {
     if (!context) return '';
@@ -347,6 +363,16 @@
     // fatal startup error, and a memory allocation error or Wasm trap can stop the runtime itself.
     if (fatal || reason === 'out-of-memory' || reason === 'wasm-trap') snapshot('failed', reason, true);
   }
+  function assetFailure(detail, error) {
+    if (!active || !detail || !failures.has(detail.failure)) return;
+    if (validRelease(detail.workerVersion)) workerVersion = detail.workerVersion;
+    let location = error ? stackLocation(error.stack) : {};
+    if (error && !location.sourceFile) location = sourceLocation(error.sourceURL ?? error.fileName,
+      error.line ?? error.lineNumber, error.column ?? error.columnNumber);
+    const message = error ? (error.name ? error.name + ': ' : '') + (error.message ?? String(error)) : 'Asset load failed: ' + detail.failure;
+    queueError(message, error?.stack, undefined, { ...detail, ...location });
+    if (error && typeof error === 'object') captured.add(error);
+  }
 
   window.soccerDiagnostics = {
     get backend() { return backend; },
@@ -391,13 +417,27 @@
     },
     context(next) { if (active && validScreen(next)) screen = currentStage !== 'lobby-ready' && /^loading(?:\/error)?$/.test(next) ? stageScreen() : next; },
     workerVersion(version) { if (active && validRelease(version)) workerVersion = version; },
-    assetFailure(detail, error) {
-      if (!active || !detail || !failures.has(detail.failure)) return;
-      if (validRelease(detail.workerVersion)) workerVersion = detail.workerVersion;
-      const location = error ? stackLocation(error.stack) : {};
-      const message = error ? (error.name ? error.name + ': ' : '') + (error.message ?? String(error)) : 'Asset load failed: ' + detail.failure;
-      queueError(message, error?.stack, undefined, { ...detail, ...location });
-      if (error && typeof error === 'object') captured.add(error);
+    assetFailure,
+    unityDownloadResponse(url, status, contentLength) {
+      if (!active) return;
+      const path = runtimeAssetPath(url);
+      if (!canTrackUnityDownload(path)) return;
+      const expectedBytes = /^\d+$/.test(contentLength ?? '') ? Number(contentLength) : undefined;
+      unityDownloads.set(path, { httpStatus: status, receivedBytes: 0, expectedBytes });
+    },
+    unityDownloadProgress(url, event) {
+      if (!active) return;
+      const path = runtimeAssetPath(url);
+      if (!canTrackUnityDownload(path)) return;
+      unityDownloads.set(path, { httpStatus: event.response?.status, receivedBytes: event.loaded,
+        expectedBytes: event.lengthComputable ? event.total : undefined });
+    },
+    unityDownloadFailure(url, error, loaderPath) {
+      if (!active) return;
+      const path = runtimeAssetPath(url);
+      assetFailure({ failure: 'unity-asset-request', assetPath: path, sourceFile: loaderPath,
+        ...unityDownloads.get(path), online: navigator.onLine, hidden: document.hidden }, error);
+      unityDownloads.delete(path);
     },
     failUnity(reason, error) { capture(error, reason ?? (error ? classify(error) : 'unity'), true); },
     recordUnity(reportJSON) {
