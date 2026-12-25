@@ -17,6 +17,7 @@
     h1 { font-size: 4rem; margin: 0; }
     #unity-canvas { display: block; width: 100vw; height: 100dvh; background: #171514; outline: none; }
     #soccer-loading { position: fixed; inset: 0; z-index: 1; overflow: hidden; background: #171514; }
+    #opening { position: fixed; inset: 0; display: grid; place-content: center; background: #171514; color: #f5efe8; }
     .loading-art { width: 100%; height: 100%; object-fit: cover; }
     .loading-status {
       position: absolute;
@@ -32,6 +33,7 @@
     }
     .loading-label { display: grid; justify-items: end; white-space: nowrap; }
     .loading-label span { grid-area: 1 / 1; }
+    .loading-label .loading-progress { grid-area: 2 / 1; min-height: 1.2em; font-variant-numeric: tabular-nums; }
     .loading-yarn { width: calc(128 * var(--loading-pixel)); aspect-ratio: 1; overflow: hidden; }
     .loading-yarn img { display: block; width: 618.75%; max-width: none; will-change: transform; }
     .release-recovery {
@@ -62,5 +64,13 @@
   <script src="./shader-warmup.js" defer></script>
   <script src="./loader.js" defer></script>
 </head>
-<body><main id="game"><div><h1>404</h1><p>Page not found</p></div></main></body>
+<body><main id="game"><div><h1>404</h1><p>Page not found</p></div></main>
+<script>
+  // A link with a key in it is still being checked. Without one the page stays a plain 404. Every loader replaces
+  // what is inside #game, so a cached older loader clears this too.
+  if (/[#&?](unlock|password|variant)=[^&#]/.test(location.href)) {
+    document.querySelector('#game').innerHTML = '<div id="opening">Loading Miso Ball…</div>';
+    document.title = 'Miso Ball';
+  }
+</script></body>
 </html>

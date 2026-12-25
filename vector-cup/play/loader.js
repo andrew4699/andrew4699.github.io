@@ -81,6 +81,10 @@ function showLoading(screen, assetRoot, onClose) {
   atlas.alt = '';
   atlas.src = assetRoot + 'Build/Loading/MisoYarnLoader.png';
   yarn.append(atlas);
+  const progress = document.createElement('span');
+  progress.className = 'loading-progress';
+  progress.setAttribute('aria-hidden', 'true');
+  label.append(progress);
   status.append(label, yarn);
   splash.append(art, status);
   screen.replaceChildren(splash);
@@ -122,7 +126,11 @@ function showLoading(screen, assetRoot, onClose) {
     delete window.soccerLoadingPresented;
   }
   window.soccerLoadingPresented = close;
-  return { ready, close };
+  // Unity has no figure of its own until a whole file is unpacked, so count what the service worker received.
+  function received(bytes, total) {
+    if (total) progress.textContent = `${Math.min(99, Math.floor(bytes / total * 100))}% loaded`;
+  }
+  return { ready, close, received };
 }
 
 // A variant is the base64 of the password with every letter moved one place forward (a to b, Z to A).
@@ -156,7 +164,7 @@ function reloadButton() {
   return button;
 }
 
-function showRecovery(outdated = false, startup = true) {
+function showRecovery(outdated = false, startup = true, stopped = null) {
   const existing = document.getElementById('release-recovery');
   if (existing && !startup) return;
   existing?.remove();
@@ -166,9 +174,9 @@ function showRecovery(outdated = false, startup = true) {
   panel.className = startup ? 'release-recovery' : 'release-recovery release-update';
   panel.setAttribute('role', startup ? 'alert' : 'status');
   const title = document.createElement('h2');
-  title.textContent = outdated ? 'A new version is available' : 'Miso Ball could not load';
+  title.textContent = outdated ? 'A new version is available' : stopped ? 'Miso Ball stopped' : 'Miso Ball could not load';
   const detail = document.createElement('p');
-  detail.textContent = outdated ? 'Reload the game to get the latest version.' : 'Check your connection and reload the game.';
+  detail.textContent = outdated ? 'Reload the game to get the latest version.' : stopped ?? 'Check your connection and reload the game.';
   panel.append(title, detail, reloadButton());
   if (startup) document.querySelector('#game').replaceChildren(panel);
   else document.body.append(panel);
@@ -413,14 +421,14 @@ async function loadSoccer() {
   };
 
   // The release key stays in the fragment. Unity reads the release backend from the page rather than
-  // the address, so links stay short and never pin a stale server. `?backend=` remains a manual override.
+  // the address, so an address never pins a stale server. `?backend=` remains a manual override.
   url.searchParams.delete('password');
   url.searchParams.delete('variant');
   const backendOverride = url.searchParams.get('backend');
   const previousProductionBackend = 'https://implausible-olympia-electromyographic.ngrok-free.dev';
   const usesPreviousProductionBackend = backendOverride === previousProductionBackend
     || backendOverride === previousProductionBackend + '/';
-  // Older releases wrote the backend into every address and invite, so drop those copies too.
+  // Older releases wrote the backend into every address and shared it in invite links, so drop those copies too.
   if (backendOverride === release.backend || backendOverride === release.backend.replace(/\/$/, '')
     || (release.backend === 'https://prod.misoarena.com/' && usesPreviousProductionBackend)) {
     url.searchParams.delete('backend');
@@ -433,12 +441,19 @@ async function loadSoccer() {
   try { diagnostics?.start(url.searchParams.get('backend') ?? release.backend, release.commitSha ?? version, version); }
   catch { /* Diagnostics must not block the game. */ }
 
+  let splash;
+  const engineBytes = new Map();
   diagnostics?.stage('service-worker');
   navigator.serviceWorker.addEventListener('message', ({ data, ports }) => {
     try {
       diagnostics?.workerVersion(data?.workerVersion ?? data?.diagnosticWorkerVersion);
       if (data?.assetDiagnostic) diagnostics?.assetFailure(data.assetDiagnostic);
     } catch { /* Diagnostics must not interrupt a key exchange. */ }
+    if (data?.downloadProgress) {
+      engineBytes.set(data.downloadProgress.path, data.downloadProgress.received);
+      splash?.received([...engineBytes.values()].reduce((sum, bytes) => sum + bytes, 0), release.engineBytes);
+      return;
+    }
     const published = data?.assetDiagnostic?.publishedVersion;
     if (data?.assetDiagnostic?.releaseVersion === version && published && published !== version) {
       outdated = true;
@@ -483,7 +498,7 @@ async function loadSoccer() {
     } catch { /* Unity will request the assets normally. */ }
   }
   let shaderWarmup;
-  const splash = showLoading(screen, assetRoot, () => shaderWarmup?.finish());
+  splash = showLoading(screen, assetRoot, () => shaderWarmup?.finish());
   function createCanvas() {
     const canvas = document.createElement('canvas');
     canvas.id = 'unity-canvas';
@@ -518,6 +533,7 @@ async function loadSoccer() {
     });
     await Promise.all([loaded, splash.ready]);
     canvas ??= createCanvas();
+    let engineStopped = false;
     const config = {
       dataUrl: assetRoot + release.build.data,
       frameworkUrl: assetRoot + release.build['framework.js'],
@@ -528,6 +544,19 @@ async function loadSoccer() {
       productVersion: '1.0',
       // Unity's own cache can't revalidate these files, so it stored a full copy of every release without reusing it.
       cacheControl: () => 'no-store',
+      // An engine that has stopped cannot say so itself. Unity would show a stack trace in a browser alert and leave
+      // the last picture on the screen, often the loading page of a phone that ran out of memory.
+      errorHandler: message => {
+        if (!/\babort(ed)?\(|\bOOM\b|out of memory|memory access out of bounds|unreachable/i.test(message)) return false;
+        if (engineStopped) return true;
+        engineStopped = true;
+        try { shaderWarmup?.cancel(); } catch { }
+        stopCanvasWatch?.();
+        splash.close();
+        showRecovery(false, true, /\bOOM\b|out of memory/i.test(message)
+          ? 'This device ran out of memory. Close other tabs and apps, then reload the game.' : 'Reload the game to try again.');
+        return true;
+      },
     };
     stopCanvasWatch = configureSoccerCanvas(canvas, config);
     let wasmStarted = false;
@@ -549,9 +578,34 @@ async function loadSoccer() {
   }
 }
 
+// A browser announces a controller once, at its first button press. Unity only starts listening late in the
+// load, so a press on the loading screen left the controller dead until the page was reloaded.
+function keepEarlyGamepads() {
+  const early = new Set(), listen = window.addEventListener.bind(window);
+  listen('gamepadconnected', event => early.add(event.gamepad.index));
+  listen('gamepaddisconnected', event => early.delete(event.gamepad.index));
+  window.addEventListener = (type, listener, options) => {
+    listen(type, listener, options);
+    if (type !== 'gamepadconnected') return;
+    const missed = [...early];
+    setTimeout(() => {
+      for (const index of missed) {
+        const gamepad = navigator.getGamepads?.()[index];
+        if (gamepad) listener.call(window, Object.defineProperty(new Event(type), 'gamepad', { value: gamepad }));
+      }
+    });
+  };
+}
+keepEarlyGamepads();
+
 // Invalid links keep the same 404 surface as the previous release.
 loadSoccer().catch(error => {
   window.soccerDiagnostics?.failUnity(undefined, error);
   if (window.soccerShowRecovery) window.soccerShowRecovery();
   else showRecovery();
+}).finally(() => {
+  const opening = document.getElementById('opening');
+  if (!opening) return;
+  opening.outerHTML = '<div><h1>404</h1><p>Page not found</p></div>';
+  document.title = '404 · Page not found';
 });

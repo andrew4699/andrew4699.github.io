@@ -2,7 +2,7 @@ const prefix = new URL('runtime/', self.registration.scope).pathname;
 const offlineScope = new URL('./', self.registration.scope);
 const offlineCachePrefix = `MisoOffline:${offlineScope.pathname}:`;
 // The packager stamps the exact worker source, independently of the page's release.
-const workerStamp = '4b8ac20efd4a5b88492840aad13be75b';
+const workerStamp = '4944b8a6e5a967a810d937f176e9f044';
 const isVersion = value => typeof value === 'string' && /^[a-f0-9]{32}(?![\s\S])/.test(value);
 const workerVersion = isVersion(workerStamp) ? workerStamp : undefined;
 
@@ -181,7 +181,7 @@ function releaseAccess(clientId, version, assetPath) {
 const retryDelays = [500, 1000, 2000, 4000, 8000, 15000];
 const downloadIdleMs = 15000;
 
-async function download(url, signal, cache) {
+async function download(url, signal, cache, onBytes) {
   if (signal?.aborted) throw signal.reason;
   const version = url.searchParams.get('v');
   if (cache !== 'reload' && isVersion(version)) {
@@ -190,7 +190,10 @@ async function download(url, signal, cache) {
       let bytes;
       try { bytes = await response.arrayBuffer(); } catch { /* Fall back to the normal download. */ }
       if (signal?.aborted) throw signal.reason;
-      if (bytes) return { bytes, httpStatus: response.status, retryCount: 0 };
+      if (bytes) {
+        onBytes?.(bytes.byteLength);
+        return { bytes, httpStatus: response.status, retryCount: 0 };
+      }
     }
   }
   let stalls = 0;
@@ -200,7 +203,7 @@ async function download(url, signal, cache) {
     const abort = new AbortController();
     const onAbort = () => abort.abort(signal.reason);
     signal?.addEventListener('abort', onAbort, { once: true });
-    let timer;
+    let timer, received = 0;
     function progress() {
       clearTimeout(timer);
       timer = setTimeout(() => { stalls++; abort.abort(); }, downloadIdleMs);
@@ -212,7 +215,12 @@ async function download(url, signal, cache) {
       if (response.ok) {
         progress();
         const body = response.body?.pipeThrough(new TransformStream({
-          transform(chunk, controller) { progress(); controller.enqueue(chunk); },
+          transform(chunk, controller) {
+            progress();
+            received += chunk.byteLength;
+            onBytes?.(chunk.byteLength);
+            controller.enqueue(chunk);
+          },
         }));
         const bytes = await (body ? new Response(body) : response).arrayBuffer();
         return { bytes, httpStatus, retryCount: attempt };
@@ -220,7 +228,7 @@ async function download(url, signal, cache) {
       status = response.status;
       failure = 'download-http';
       response.body?.cancel().catch(() => {});
-    } catch { } // A dropped connection, including a failure while reading a successful response.
+    } catch { onBytes?.(-received); } // A dropped connection, including a failure while reading a successful response.
     finally { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); }
     if (signal?.aborted) throw signal.reason;
     const temporary = status >= 500 || status === 429 || status === 408;
@@ -283,10 +291,10 @@ function prefetchStartupPart(clientId, asset) {
   return entry.task;
 }
 
-async function takeStartupPrefetch(clientId, asset, signal) {
+async function takeStartupPrefetch(clientId, asset, signal, onBytes) {
   const key = prefetchKey(clientId, asset);
   const entry = startupPrefetch.get(key);
-  if (!entry) return download(asset, signal);
+  if (!entry) return download(asset, signal, undefined, onBytes);
   startupPrefetch.delete(key);
   clearTimeout(entry.expiry);
   const cancel = () => entry.abort.abort(signal.reason);
@@ -295,7 +303,7 @@ async function takeStartupPrefetch(clientId, asset, signal) {
   try {
     return await entry.task;
   } catch {
-    return await download(asset, signal);
+    return await download(asset, signal, undefined, onBytes);
   } finally {
     signal?.removeEventListener('abort', cancel);
   }
@@ -431,6 +439,18 @@ function observeDecompression(stream, report, stop) {
   }, { highWaterMark: 0 });
 }
 
+// Tell the loading screen how much of an engine file has arrived.
+function progressReporter(clientId, path) {
+  let received = 0, sentAt = 0;
+  return bytes => {
+    received += bytes;
+    const now = Date.now();
+    if (now - sentAt < 200) return;
+    sentAt = now;
+    self.clients.get(clientId).then(client => client?.postMessage({ downloadProgress: { path, received } })).catch(() => {});
+  };
+}
+
 async function serve(event, requestPath) {
   const { clientId, request } = event;
   const match = /^([a-f0-9]{32})\/((?:Build|StreamingAssets)\/.+)$/.exec(requestPath);
@@ -459,14 +479,15 @@ async function serve(event, requestPath) {
     const { parts = 1, bytes, chunkBytes } = access.split[path] ?? {};
     const multipart = chunkBytes || parts > 1;
     let singlePartDownload;
+    const onBytes = path.startsWith('Build/') ? progressReporter(clientId, path) : undefined;
     async function open(part, signal) {
       const asset = new URL('encrypted/' + encodedPath + '.enc' + (multipart ? '.' + part : ''), self.registration.scope);
       asset.searchParams.set('v', version);
       async function read(retryCount = 0, fresh = false) {
         let downloaded;
         try {
-          downloaded = fresh || multipart ? await download(asset, signal, fresh ? 'reload' : undefined)
-            : await takeStartupPrefetch(clientId, asset, signal);
+          downloaded = fresh || multipart ? await download(asset, signal, fresh ? 'reload' : undefined, onBytes)
+            : await takeStartupPrefetch(clientId, asset, signal, onBytes);
         } catch (error) {
           if (error?.retryCount !== undefined) error.retryCount += retryCount;
           throw error;
