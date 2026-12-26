@@ -1,7 +1,7 @@
 {
-  "name": "Pad Test 4",
-  "short_name": "Pad Test 4",
-  "start_url": "./?v=4",
+  "name": "Pad Test 5",
+  "short_name": "Pad Test 5",
+  "start_url": "./?v=5",
   "scope": "./",
   "display": "fullscreen",
   "background_color": "#171514"
