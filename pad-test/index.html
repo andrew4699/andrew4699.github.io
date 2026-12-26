@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Pad Test">
+<title>Pad Test</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { background: #171514; color: #fff; font: 600 clamp(16px, 5vmin, 24px)/1.35 system-ui; touch-action: none; -webkit-user-select: none; user-select: none; }
+  body.no-tap { background: #171514; } body.canceled { background: #8d2525; } body.fix { background: #23508f; }
+  body.normal { background: #1f6b3a; } body.keyboard { background: #6a5312; }
+  #unity-canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  main { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 0.7em; padding: 20px; box-sizing: border-box; text-align: center; pointer-events: none; }
+  #live { font-size: 0.65em; font-weight: 500; opacity: 0.85; }
+  #report { font-size: 0.65em; font-weight: 500; text-align: left; margin: 0 auto; }
+  #report div { padding: 2px 0; }
+  input { pointer-events: auto; font: inherit; padding: 12px; width: 70%; margin: auto; -webkit-user-select: text; user-select: text; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="unity-canvas" hidden></canvas>
+<main><div id="text"></div><input id="field" hidden><div id="report" hidden></div><div id="live"></div></main>
+<script>
+// Finds out whether iOS gives a controller to a web page opened from the Home Screen, and what kind of
+// tap that takes. Everything stays on this page. The policy above blocks every request.
+const stepSeconds = 12;
+const element = id => document.getElementById(id);
+const canvas = element('unity-canvas'), field = element('field');
+const homeScreen = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const steps = [
+  { name: 'no-tap', label: 'No tap', text: 'Do not touch the screen. Keep pressing controller buttons.' },
+  { name: 'canceled', label: 'Tap the page cancels, like the game', text: 'Tap the red screen once. Then keep pressing controller buttons.' },
+  { name: 'fix', label: 'Same tap with the proposed fix', text: 'Tap the blue screen once. Then keep pressing controller buttons.' },
+  { name: 'normal', label: 'Normal tap', text: 'Tap the green screen once. Then keep pressing controller buttons.' },
+  { name: 'keyboard', label: 'Tap that opens the keyboard', text: 'Tap the white box so the keyboard opens. Then keep pressing controller buttons.' },
+];
+let current = -1, armedAt = null, finished = false, pad = null, pressed = '', connected = 0, lost = 0;
+
+// The proposed fix, unchanged.
+/* fix start */
+function letCanvasTapsFocusPage() {
+  const onCanvas = event => event.target?.id === 'unity-canvas';
+  let focusing = false, ignoreMouseUntil = 0;
+  function touched(event) {
+    if (!onCanvas(event)) return;
+    if (event.type === 'touchstart' && event.touches.length === 1) focusing = !document.hasFocus();
+    if (!focusing) return;
+    // Unity still receives the touch. Only its request to cancel the browser's tap is dropped.
+    event.preventDefault = () => {};
+    if (event.touches.length) return;
+    focusing = false;
+    ignoreMouseUntil = performance.now() + 1000;
+  }
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel'])
+    window.addEventListener(type, touched, { capture: true, passive: true });
+  // The browser follows an ordinary tap with mouse events. Unity already handled the touch.
+  for (const type of ['mousemove', 'mousedown', 'mouseup', 'click']) {
+    window.addEventListener(type, event => {
+      if (!event.isTrusted || !onCanvas(event) || performance.now() > ignoreMouseUntil) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+  }
+}
+/* fix end */
+
+function readControllers() {
+  const pads = Array.from(navigator.getGamepads?.() ?? []).filter(Boolean);
+  const inputs = pads.flatMap(item => [
+    ...item.buttons.flatMap((button, index) => button.pressed ? ['button ' + index] : []),
+    ...item.axes.flatMap((axis, index) => Math.abs(axis) > 0.5 ? ['stick ' + index] : []),
+  ]);
+  pressed = inputs.join(', ');
+  if (inputs.length) pad = pads.find(item => item.buttons.some(button => button.pressed) || item.axes.some(axis => Math.abs(axis) > 0.5));
+  element('live').textContent = `Live: focus ${document.hasFocus() ? 'yes' : 'no'}, controller ${pads.length ? 'seen' : 'not seen'}${pressed ? ', ' + pressed : ''}`;
+}
+function frame() {
+  requestAnimationFrame(frame);
+  readControllers();
+  if (finished) return;
+  const step = steps[current];
+  if (pressed) return finish(step);
+  if (!step || armedAt === null || performance.now() - armedAt < stepSeconds * 1000) return;
+  step.result = 'no input';
+  step.focus = document.hasFocus();
+  if (current + 1 < steps.length) begin(current + 1);
+  else finish();
+}
+function begin(index) {
+  current = index;
+  const { name, text } = steps[index];
+  armedAt = name === 'no-tap' ? performance.now() : null;
+  document.body.className = name;
+  canvas.hidden = name !== 'canceled' && name !== 'fix';
+  field.hidden = name !== 'keyboard';
+  if (name === 'fix') letCanvasTapsFocusPage();
+  element('text').textContent = `${index + 1} of ${steps.length} · ${text}`;
+}
+function finish(step) {
+  finished = true;
+  if (step) { step.result = 'WORKS'; step.focus = document.hasFocus(); }
+  document.body.className = '';
+  canvas.hidden = field.hidden = true;
+  field.blur();
+  const verdict = {
+    'no-tap': 'The controller works with no tap. The game itself must be losing it.',
+    canceled: 'The controller works even after a tap the page cancels. The game itself must be losing it.',
+    fix: 'The proposed fix works here.',
+    normal: 'A normal tap works, but the proposed fix does not.',
+    keyboard: 'The controller works only after the keyboard opens.',
+  }[step?.name] ?? 'No controller input reached this Home Screen page.';
+  element('text').textContent = homeScreen ? 'Done. Please take a screenshot.'
+    : 'The controller works in this tab. Now use Share, then Add to Home Screen, and open Pad Test from there.';
+  const lines = [homeScreen ? verdict : 'Browser tab', ''];
+  if (homeScreen) for (const { label, result, focus } of steps)
+    lines.push(`${label}: ${result ?? 'not needed'}${result ? `, focus ${focus ? 'yes' : 'no'}` : ''}`);
+  lines.push(pad ? `Controller: ${pad.id}, mapping ${pad.mapping || 'none'}, ${pad.buttons.length} buttons, ${pad.axes.length} axes` : 'Controller: none');
+  lines.push(`Connected events: ${connected}, disconnected: ${lost}`);
+  lines.push(`Home Screen app: ${homeScreen ? 'yes' : 'no'}, https: ${isSecureContext ? 'yes' : 'no'}, controller support: ${navigator.getGamepads ? 'yes' : 'no'}`);
+  lines.push('Browser: ' + (navigator.userAgent.match(/OS [\d_]+|(?:CriOS|Version)\/[\d.]+/g)?.join(', ') ?? 'unknown') + ' · Test 1');
+  element('report').replaceChildren(...lines.filter(Boolean).map(line => Object.assign(document.createElement('div'), { textContent: line })));
+  element('report').hidden = false;
+}
+
+addEventListener('gamepadconnected', () => connected++);
+addEventListener('gamepaddisconnected', () => lost++);
+// Unity cancels both ends of every touch on its canvas.
+for (const type of ['touchstart', 'touchend']) canvas.addEventListener(type, event => event.preventDefault(), { passive: false });
+addEventListener('touchend', () => { if (['canceled', 'fix', 'normal'].includes(steps[current]?.name)) armedAt ??= performance.now(); }, { passive: true });
+field.addEventListener('focus', () => armedAt ??= performance.now());
+if (homeScreen) begin(0);
+else element('text').textContent = 'Press a few controller buttons.';
+frame();
+</script>
+</body>
+</html>
