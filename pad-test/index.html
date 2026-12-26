@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Pad Test 2">
+<title>Pad Test 2</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { background: #171514; color: #fff; font: 600 clamp(16px, 5vmin, 23px)/1.35 system-ui; touch-action: manipulation; -webkit-user-select: none; user-select: none; }
+  main { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 0.7em; padding: 20px; box-sizing: border-box; text-align: center; }
+  #count { font-size: 0.8em; opacity: 0.7; min-height: 1.4em; }
+  button, input { font: inherit; padding: 14px; width: 80%; margin: 0 auto; border: 0; border-radius: 10px; box-sizing: border-box; }
+  button { background: #ff9e39; color: #211911; }
+  input { -webkit-user-select: text; user-select: text; text-align: center; }
+  #report { font-size: 0.62em; font-weight: 500; text-align: left; margin: 0 auto; }
+  #report div { padding: 2px 0; }
+  #report div:first-child { font-weight: 700; font-size: 1.15em; }
+  #live { font-size: 0.62em; font-weight: 500; opacity: 0.85; }
+  #surface, #video { position: fixed; left: 0; bottom: 0; width: 2px; height: 2px; opacity: 0.01; pointer-events: none; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div id="count"></div>
+  <div id="text"></div>
+  <button id="action" type="button" hidden></button>
+  <input id="field" placeholder="Tap here" hidden>
+  <div id="report" hidden></div>
+  <div id="live"></div>
+</main>
+<canvas id="surface" width="16" height="16"></canvas>
+<video id="video" playsinline muted></video>
+<script>
+// Tries everything a web page can do to receive a game controller on an iPhone, one step at a time,
+// and records any other input the controller causes. Everything stays on this page: the policy
+// above blocks every request.
+const stepSeconds = 8;
+const saved = 'pad-test-2';
+const element = id => document.getElementById(id);
+const action = element('action'), field = element('field'), surface = element('surface'), video = element('video');
+const homeScreen = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const where = homeScreen ? 'This Home Screen app' : /CriOS/.test(navigator.userAgent) ? 'Chrome'
+  : /FxiOS|EdgiOS/.test(navigator.userAgent) ? 'This browser' : 'Safari';
+const press = 'Press every controller button and move both sticks.';
+const steps = [
+  { name: 'none', label: 'No touch', text: 'Do not touch the screen. ' + press },
+  { name: 'tap', label: 'Tap', button: 'Tap here', text: 'Tap the button. Then: ' + press },
+  { name: 'field', label: 'Keyboard open', text: 'Tap the white box so the keyboard opens. Then: ' + press },
+  { name: 'media', label: 'Sound and video', button: 'Start', run: startMedia, text: 'Tap Start. It may pause music on the phone. Then: ' + press },
+  { name: 'locks', label: 'Screen and pointer locks', button: 'Lock', run: requestLocks, text: 'Tap Lock. Then: ' + press },
+  { name: 'away', label: 'Left and came back', text: 'Go to the Home Screen, then come back to this page. Then: ' + press },
+  { name: 'reload', label: 'Reloaded', button: 'Reload', run: reload, text: 'Tap Reload. Then do not touch the screen. ' + press },
+  { name: 'reconnect', label: 'Controller reconnected', button: 'It has reconnected',
+    text: 'Turn the controller off and on: hold PS until its light goes out, then press PS. Once it has reconnected, tap the button. Then: ' + press },
+];
+let index = -1, armedAt = null, finished = false, away = false, lastTouch = -Infinity;
+let pads = [], pad = null, pressed = '', hadInput = false, connected = 0, lost = 0, audio = null;
+let results = [], other = {}, tried = {};
+
+const wait = ms => new Promise(done => setTimeout(done, ms));
+const fromTouch = () => performance.now() - lastTouch < 1000;
+const note = label => { other[label] = (other[label] ?? 0) + 1; };
+
+function startMedia() {
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* Optional. */ }
+  try {
+    audio = new (window.AudioContext ?? window.webkitAudioContext)();
+    const tone = audio.createOscillator(), volume = audio.createGain();
+    volume.gain.value = 0.0001;
+    tone.connect(volume).connect(audio.destination);
+    tone.start();
+    audio.resume();
+  } catch { /* Reported below. */ }
+  try {
+    const context = surface.getContext('2d');
+    setInterval(() => { context.fillStyle = Date.now() % 2 ? '#000' : '#111'; context.fillRect(0, 0, 16, 16); }, 100);
+    video.srcObject = surface.captureStream(10);
+    video.play().catch(() => {});
+  } catch { /* Reported below. */ }
+  return wait(700).then(() => {
+    tried.sound = audio?.state === 'running' ? 'on' : 'refused';
+    tried.video = video.srcObject && !video.paused ? 'on' : 'refused';
+  });
+}
+
+function requestLocks() {
+  const root = document.documentElement;
+  // Each request starts inside the tap, as browsers require.
+  const requests = [
+    ['pointer lock', surface, 'requestPointerLock', []],
+    ['fullscreen', root, root.requestFullscreen ? 'requestFullscreen' : 'webkitRequestFullscreen', []],
+    ['rotation lock', screen.orientation, 'lock', [screen.orientation?.type]],
+    ['keyboard lock', navigator.keyboard, 'lock', []],
+    ['wake lock', navigator.wakeLock, 'request', ['screen']],
+  ].map(async ([name, target, method, parameters]) => {
+    if (typeof target?.[method] !== 'function') return void (tried[name] = 'missing');
+    tried[name] = 'no answer';
+    try {
+      await target[method](...parameters);
+      tried[name] = name !== 'pointer lock' || document.pointerLockElement ? 'on' : 'refused';
+    } catch { tried[name] = 'refused'; }
+  });
+  return Promise.race([Promise.all(requests), wait(1500)]);
+}
+
+function reload() {
+  sessionStorage.setItem(saved, JSON.stringify({ index, results, other, tried, connected, lost }));
+  location.reload();
+  return new Promise(() => {});
+}
+
+function read() {
+  try { pads = Array.from(navigator.getGamepads?.() ?? []).filter(Boolean); } catch { pads = []; }
+  const inputs = pads.flatMap(item => [
+    ...item.buttons.flatMap((button, number) => button.pressed ? ['button ' + number] : []),
+    ...item.axes.flatMap((axis, number) => Math.abs(axis) > 0.5 ? ['stick ' + number] : []),
+  ]);
+  pressed = inputs.join(', ');
+  pad = pads[0] ?? pad;
+  hadInput ||= inputs.length > 0;
+  element('live').textContent = `Live: focus ${document.hasFocus() ? 'yes' : 'no'}, controller ${pads.length ? 'seen' : 'not seen'}${pressed ? ', ' + pressed : ''}`;
+}
+
+function tick() {
+  read();
+  if (finished) return showReport();
+  if (pads.length) return finish(steps[index]);
+  if (armedAt === null) return;
+  const left = stepSeconds - (performance.now() - armedAt) / 1000;
+  element('count').textContent = left > 0 ? `Keep pressing: ${Math.ceil(left)} s` : '';
+  if (left > 0) return;
+  results[index] = 'no';
+  if (index + 1 < steps.length) begin(index + 1);
+  else finish();
+}
+
+function begin(number, reloaded) {
+  index = number;
+  const step = steps[number];
+  armedAt = step.name === 'none' || reloaded ? performance.now() : null;
+  action.hidden = !step.button || Boolean(reloaded);
+  action.textContent = step.button ?? '';
+  field.blur();
+  field.hidden = step.name !== 'field';
+  element('count').textContent = '';
+  element('text').textContent = `${number + 1} of ${steps.length} · ${reloaded ? 'Reloaded. Do not touch the screen. ' + press : step.text}`;
+}
+
+function finish(step) {
+  finished = true;
+  if (step) results[index] = 'yes';
+  action.hidden = field.hidden = true;
+  field.blur();
+  element('count').textContent = '';
+  element('text').textContent = 'Done. Please take a screenshot.';
+  element('report').hidden = false;
+  showReport();
+}
+
+function showReport() {
+  const found = results.indexOf('yes');
+  const others = Object.entries(other).map(([label, count]) => `${label} ×${count}`);
+  const lines = [
+    found < 0 ? `${where} never saw the controller.` : `${where} saw the controller at step ${found + 1}: ${steps[found].label}.`,
+    'Other input while pressing: ' + (others.length ? others.slice(0, 10).join(', ') : 'none'),
+    steps.map(({ label }, number) => `${label} ${{ yes: '✓', no: '✗' }[results[number]] ?? '–'}`).join(' · '),
+    'Tried: ' + (Object.entries(tried).map(([name, outcome]) => `${name} ${outcome}`).join(', ') || 'nothing yet'),
+    pad ? `Controller: ${pad.id}, mapping ${pad.mapping || 'none'}, ${pad.buttons.length} buttons, ${pad.axes.length} axes, input ${hadInput ? 'read' : 'not read yet'}` : 'Controller: none',
+    `Connected events: ${connected}, disconnected: ${lost}`,
+    `Home Screen app: ${homeScreen ? 'yes' : 'no'}, https: ${isSecureContext ? 'yes' : 'no'}, controller support: ${navigator.getGamepads ? 'yes' : 'no'}`,
+    'Browser: ' + (navigator.userAgent.match(/OS [\d_]+|(?:CriOS|FxiOS|EdgiOS|Version)\/[\d.]+/g)?.join(', ') ?? 'unknown') + ' · Test 2',
+  ];
+  const report = element('report');
+  if (report.dataset.shown === lines.join('\n')) return;
+  report.dataset.shown = lines.join('\n');
+  report.replaceChildren(...lines.map(line => Object.assign(document.createElement('div'), { textContent: line })));
+}
+
+// Anything here that arrives without a touch came from the controller, or from iOS acting on its behalf.
+for (const type of ['touchstart', 'touchend', 'touchcancel'])
+  addEventListener(type, () => { lastTouch = performance.now(); }, { capture: true, passive: true });
+addEventListener('keydown', event => { if (!event.repeat) note('key ' + (event.key === ' ' ? 'Space' : event.key)); }, true);
+addEventListener('click', () => { if (!fromTouch()) note('click'); }, true);
+addEventListener('focusin', () => { if (!fromTouch()) note('focus move'); }, true);
+addEventListener('pointerdown', event => { if (event.pointerType !== 'touch') note(event.pointerType + ' press'); }, true);
+addEventListener('mousemove', () => { if (!fromTouch()) note('mouse move'); }, true);
+addEventListener('wheel', () => note('scroll'), { capture: true, passive: true });
+addEventListener('gamepadconnected', () => connected++);
+addEventListener('gamepaddisconnected', () => lost++);
+
+action.addEventListener('click', async () => {
+  if (finished || armedAt !== null) return;
+  action.hidden = true;
+  try { await steps[index].run?.(); } catch { /* The step still counts. */ }
+  armedAt = performance.now();
+});
+field.addEventListener('focus', () => { if (steps[index]?.name === 'field') armedAt ??= performance.now(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') away = true;
+  else if (away && steps[index]?.name === 'away') armedAt ??= performance.now();
+});
+
+const resumed = JSON.parse(sessionStorage.getItem(saved) ?? 'null');
+sessionStorage.removeItem(saved);
+if (resumed) ({ results, other, tried, connected, lost } = resumed);
+begin(resumed ? resumed.index : 0, Boolean(resumed));
+setInterval(tick, 30);
+</script>
+</body>
+</html>
