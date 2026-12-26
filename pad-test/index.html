@@ -5,8 +5,8 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; manifest-src 'self'">
 <meta name="robots" content="noindex">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="manifest" href="manifest.webmanifest?v=4">
-<title>Pad Test 4</title>
+<link rel="manifest" href="manifest.webmanifest?v=5">
+<title>Pad Test 5</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; }
   body { background: #171514; color: #fff; font: 600 clamp(16px, 5vmin, 23px)/1.35 system-ui; touch-action: manipulation; -webkit-user-select: none; user-select: none; }
@@ -14,6 +14,9 @@
   #count { font-size: 0.8em; opacity: 0.7; min-height: 1.4em; }
   button { font: inherit; padding: 14px; width: 80%; margin: 0 auto; border: 0; border-radius: 10px; box-sizing: border-box; }
   button { background: #ff9e39; color: #211911; }
+  #again { background: #d8d2cc; }
+  #box { font: inherit; font-size: 16px; padding: 14px; width: 80%; margin: 0 auto; border: 0; border-radius: 10px; box-sizing: border-box; }
+  #quiet { position: fixed; left: 0; bottom: 0; width: 2px; height: 2px; padding: 0; border: 0; opacity: 0.01; font-size: 16px; }
   #report { font-size: 0.6em; font-weight: 500; text-align: left; margin: 0 auto; }
   #report div { padding: 2px 0; }
   #report div:first-child { font-weight: 700; font-size: 1.15em; }
@@ -25,50 +28,49 @@
 <main>
   <div id="count"></div>
   <div id="text"></div>
-  <button id="action" type="button" hidden>Show a message</button>
+  <button id="action" type="button" hidden></button>
+  <input id="box" type="text" placeholder="Tap here" autocomplete="off" hidden>
   <div id="report" hidden></div>
+  <button id="again" type="button" hidden>Start over</button>
   <div id="live"></div>
 </main>
+<input id="quiet" type="text" inputmode="none" tabindex="-1" aria-hidden="true">
 <script>
-// Fourth test. Test 3 showed that closing an iOS message box gives a Home Screen page the controller.
-// This finds out what a game needs to know: whether the message can come before the page asks for
-// controllers, whether it needs a tap first, and whether the controller survives leaving the app.
+// Fifth test. A message box gives a Home Screen page the controller. This looks for a way that
+// shows nothing. Safari's source says a page gets the controller if it is in the active window when
+// it first asks for controllers, and a page can only ask for the first time once. So each time the
+// app is opened this tries one quiet way, asks, and then checks that a message box still works.
 // Everything stays on this page.
-const stepSeconds = 8, returnSeconds = 15;
+const stepSeconds = 7;
 const element = id => document.getElementById(id);
-const action = element('action');
+const action = element('action'), box = element('box'), quiet = element('quiet'), again = element('again');
 const homeScreen = navigator.standalone === true || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches;
-const where = homeScreen ? 'This Home Screen app' : /CriOS/.test(navigator.userAgent) ? 'Chrome'
-  : /FxiOS|EdgiOS/.test(navigator.userAgent) ? 'This browser' : 'Safari';
 const press = 'Press every controller button and move both sticks.';
-const phases = [
-  { label: 'Message before the page asks for controllers' },
-  { label: 'Message with no touch, after asking' },
-  { label: 'Message after a tap', tap: true },
+const ways = [
+  { name: 'tap', label: 'A tap', button: 'Tap me', text: 'Tap the button. Then: ' + press },
+  { name: 'field', label: 'A tap that selects a hidden text box', button: 'Tap me', text: 'Tap the button. Then: ' + press },
+  { name: 'keyboard', label: 'Opening the keyboard', text: 'Tap the box so the keyboard opens. It closes by itself. Then: ' + press },
 ];
-let phase = -1, stage = 'message', armedAt = null, watching = false, away = false, returnedAt = null, pressesAtReturn = 0;
-let pads = [], pad = null, pressed = '', down = false, presses = 0, connected = 0, lost = 0, after = null, revived = null;
-const results = [], other = {};
-let lastTouch = -Infinity;
+const saved = (() => { try { return JSON.parse(localStorage.getItem('pad-test-5')) ?? {}; } catch { return {}; } })();
+const results = saved.results ?? [];
+let stage = 'way', armedAt = null, watching = false, lastTouch = -Infinity;
+let pads = [], pad = null, pressed = '', down = false, presses = 0, connected = 0, lost = 0;
+const other = {};
+const way = ways[results.length];
+const result = way && { name: way.name, quiet: 'not finished', message: 'not tried', detail: '' };
 
+const save = () => { try { localStorage.setItem('pad-test-5', JSON.stringify({ results })); } catch { /* The report still shows. */ } };
+const say = text => { element('text').textContent = text; };
 const fromTouch = () => performance.now() - lastTouch < 1000;
 const note = label => { other[label] = (other[label] ?? 0) + 1; };
-const say = text => { element('text').textContent = text; };
 
-function message() {
-  alert('Close this message. Then press every controller button.');
-  // The page asks for controllers only from here on.
+// The page's first request for controllers. Nothing before this touches them.
+function ask() {
+  if (watching) return;
   watching = true;
+  addEventListener('gamepadconnected', () => connected++);
+  addEventListener('gamepaddisconnected', () => lost++);
   armedAt = performance.now();
-}
-
-function begin(number) {
-  phase = number;
-  armedAt = null;
-  action.hidden = !phases[number].tap;
-  say(`${number + 1} of ${phases.length} · ${phases[number].tap ? 'Tap the button and close the message.' : 'Close the message that appears.'} Then: ${press}`);
-  // Let the page draw before the message box covers it.
-  if (!phases[number].tap) setTimeout(message, 400);
 }
 
 function read() {
@@ -81,71 +83,71 @@ function read() {
   pad = pads[0] ?? pad;
   if (inputs.length && !down) presses++;
   down = inputs.length > 0;
-  element('live').textContent = `Live: focus ${document.hasFocus() ? 'yes' : 'no'}, controller ${pads.length ? 'seen' : 'not seen'}${pressed ? ', ' + pressed : ''}`;
 }
 
 function tick() {
-  if (!watching) return;
-  read();
+  if (watching) read();
+  element('live').textContent = `Live: focus ${document.hasFocus() ? 'yes' : 'no'}, controller ${!watching ? 'not asked for yet' : pads.length ? 'seen' : 'not seen'}${pressed ? ', ' + pressed : ''}`;
   if (stage === 'done') return showReport();
-  const waited = armedAt === null ? 0 : (performance.now() - armedAt) / 1000;
-  if (stage === 'message') {
-    if (pads.length) {
-      results[phase] = 'works';
-      stage = 'leave';
-      action.hidden = true;
-      element('count').textContent = '';
-      return say('It works here. Now go to the Home Screen, come back to this app, and press controller buttons again.');
-    }
-    if (armedAt === null) return;
-    element('count').textContent = `Keep pressing: ${Math.max(0, Math.ceil(stepSeconds - waited))} s`;
-    if (waited < stepSeconds) return;
-    results[phase] = 'no';
+  if (armedAt === null) return;
+  const left = stepSeconds - (performance.now() - armedAt) / 1000;
+  if (stage === 'way') {
+    if (pads.length) { result.quiet = 'works'; return finish('It works with no message. Please take a screenshot.'); }
+    element('count').textContent = `Keep pressing: ${Math.max(0, Math.ceil(left))} s`;
+    if (left > 0) return;
+    result.quiet = 'no';
+    results.push(result);
+    save();
+    stage = 'message';
+    armedAt = null;
     element('count').textContent = '';
-    return phase + 1 < phases.length ? begin(phase + 1) : finish();
+    action.textContent = 'Show a message';
+    action.hidden = false;
+    return say('Not that way. Now tap the button and close the message. Then: ' + press);
   }
-  if (stage === 'leave') {
-    if (returnedAt === null) return;
-    if (presses > pressesAtReturn) { after = 'still works'; return finish(); }
-    if ((performance.now() - returnedAt) / 1000 < returnSeconds) return;
-    after = 'stopped';
-    stage = 'revive';
-    say(`Close the message that appears. Then: ${press}`);
-    alert('Close this message. Then press every controller button.');
-    pressesAtReturn = presses;
-    armedAt = performance.now();
-    return;
-  }
-  if (presses > pressesAtReturn) { revived = 'yes'; return finish(); }
-  if (waited < stepSeconds) return;
-  revived = 'no';
-  finish();
+  if (pads.length) { result.message = 'works'; return next(); }
+  element('count').textContent = `Keep pressing: ${Math.max(0, Math.ceil(left))} s`;
+  if (left > 0) return;
+  result.message = 'no';
+  next();
 }
 
-function finish() {
+function next() {
+  save();
+  finish(results.length < ways.length
+    ? `Round ${results.length} of ${ways.length} done. Swipe this app closed, then open it again.`
+    : 'Done. Please take a screenshot.');
+}
+
+function finish(text) {
+  if (result && !results.includes(result)) results.push(result);
+  save();
   stage = 'done';
-  watching = true;
-  action.hidden = true;
+  armedAt = null;
+  action.hidden = box.hidden = true;
+  again.hidden = false;
   element('count').textContent = '';
-  say('Done. Please take a screenshot.');
+  say(text);
   element('report').hidden = false;
   showReport();
 }
 
 function showReport() {
-  const found = results.indexOf('works');
+  const found = results.find(item => item.quiet === 'works');
   const others = Object.entries(other).map(([label, count]) => `${label} ×${count}`);
   const lines = [
-    found < 0 ? `${where} never saw the controller.` : `${where} saw the controller at step ${found + 1}.`,
-    ...phases.map(({ label }, number) => `${label}: ${results[number] ?? 'not needed'}`),
-    'After leaving and coming back: ' + (after ?? 'not tested'),
-    revived && 'A new message brings it back: ' + revived,
+    found ? `Works with no message: ${ways.find(item => item.name === found.name).label}.`
+      : results.length < ways.length ? 'No quiet way has worked yet.' : 'No quiet way worked.',
+    ...ways.map(({ name, label }) => {
+      const item = results.find(entry => entry.name === name);
+      return `${label}: ${!item ? 'not tried' : item.quiet === 'works' ? 'works' : `${item.quiet}, then a message: ${item.message}`}${item?.detail ? ` (${item.detail})` : ''}`;
+    }),
     'Other input while pressing: ' + (others.length ? others.slice(0, 8).join(', ') : 'none'),
     pad ? `Controller: ${pad.id}, mapping ${pad.mapping || 'none'}, presses read: ${presses}` : 'Controller: none',
     `Connected events: ${connected}, disconnected: ${lost}`,
-    `Home Screen app: ${homeScreen ? 'yes' : 'no'}, controller support: ${navigator.getGamepads ? 'yes' : 'no'}`,
-    'Browser: ' + (navigator.userAgent.match(/OS [\d_]+|(?:CriOS|FxiOS|EdgiOS|Version)\/[\d.]+/g)?.join(', ') ?? 'unknown') + ' · Test 4',
-  ].filter(Boolean);
+    `Home Screen app: ${homeScreen ? 'yes' : 'no'}, controller support: ${'getGamepads' in navigator ? 'yes' : 'no'}`,
+    'Browser: ' + (navigator.userAgent.match(/OS [\d_]+|(?:CriOS|FxiOS|EdgiOS|Version)\/[\d.]+/g)?.join(', ') ?? 'unknown') + ' · Test 5',
+  ];
   const report = element('report');
   if (report.dataset.shown === lines.join('\n')) return;
   report.dataset.shown = lines.join('\n');
@@ -156,23 +158,40 @@ for (const type of ['touchstart', 'touchend', 'touchcancel'])
   addEventListener(type, () => { lastTouch = performance.now(); }, { capture: true, passive: true });
 addEventListener('keydown', event => { if (!event.repeat) note('key ' + (event.key === ' ' ? 'Space' : event.key)); }, true);
 addEventListener('click', () => { if (!fromTouch()) note('click'); }, true);
+
 action.addEventListener('click', () => {
-  if (stage !== 'message' || armedAt !== null) return;
+  if (armedAt !== null || stage === 'done') return;
   action.hidden = true;
-  message();
+  if (stage === 'message') {
+    alert('Close this message. Then press every controller button.');
+    return ask(), void (armedAt = performance.now());
+  }
+  if (way.name === 'field') {
+    // Selecting a text box makes Safari claim the active window. This one opens no keyboard.
+    quiet.focus();
+    result.detail = document.activeElement === quiet ? 'box selected' : 'box not selected';
+    setTimeout(() => quiet.blur(), 1500);
+  }
+  setTimeout(ask, 400);
 });
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') away = stage === 'leave';
-  else if (away && returnedAt === null) { returnedAt = performance.now(); pressesAtReturn = presses; }
+box.addEventListener('focus', () => {
+  if (watching) return;
+  result.detail = 'keyboard asked for';
+  setTimeout(() => box.blur(), 1500);
+  setTimeout(() => { box.hidden = true; ask(); }, 2500);
 });
-// Listening for these events also counts as asking for controllers, so it waits for the first message.
-function listen() {
-  if (!watching) return setTimeout(listen, 50);
-  addEventListener('gamepadconnected', () => connected++);
-  addEventListener('gamepaddisconnected', () => lost++);
+again.addEventListener('click', () => {
+  try { localStorage.removeItem('pad-test-5'); } catch { /* Nothing was kept. */ }
+  location.reload();
+});
+
+if (!way) finish('Done. Please take a screenshot.');
+else {
+  say(`Round ${results.length + 1} of ${ways.length} · ${way.text}`);
+  action.textContent = way.button ?? '';
+  action.hidden = !way.button;
+  box.hidden = way.name !== 'keyboard';
 }
-listen();
-begin(0);
 setInterval(tick, 30);
 </script>
 </body>
