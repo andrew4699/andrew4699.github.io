@@ -1,0 +1,8 @@
+{
+  "name": "Pad Test 3",
+  "short_name": "Pad Test 3",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "background_color": "#171514"
+}
