@@ -6,20 +6,18 @@
 <meta name="robots" content="noindex">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="manifest" href="manifest.webmanifest">
-<title>Pad Test 3</title>
+<title>Pad Test 4</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; }
   body { background: #171514; color: #fff; font: 600 clamp(16px, 5vmin, 23px)/1.35 system-ui; touch-action: manipulation; -webkit-user-select: none; user-select: none; }
   main { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 0.7em; padding: 20px; box-sizing: border-box; text-align: center; }
   #count { font-size: 0.8em; opacity: 0.7; min-height: 1.4em; }
-  button, select { font: inherit; padding: 14px; width: 80%; margin: 0 auto; border: 0; border-radius: 10px; box-sizing: border-box; }
+  button { font: inherit; padding: 14px; width: 80%; margin: 0 auto; border: 0; border-radius: 10px; box-sizing: border-box; }
   button { background: #ff9e39; color: #211911; }
-  #done { background: #d8d2cc; }
   #report { font-size: 0.6em; font-weight: 500; text-align: left; margin: 0 auto; }
   #report div { padding: 2px 0; }
   #report div:first-child { font-weight: 700; font-size: 1.15em; }
   #live { font-size: 0.62em; font-weight: 500; opacity: 0.85; }
-  #surface, #video, #file { position: fixed; left: 0; bottom: 0; width: 2px; height: 2px; opacity: 0.01; pointer-events: none; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -27,88 +25,50 @@
 <main>
   <div id="count"></div>
   <div id="text"></div>
-  <button id="action" type="button" hidden></button>
-  <select id="menu" hidden><option>Pick one</option><option>Left</option><option>Right</option></select>
-  <button id="done" type="button" hidden>Done, it is closed</button>
+  <button id="action" type="button" hidden>Show a message</button>
   <div id="report" hidden></div>
   <div id="live"></div>
 </main>
-<canvas id="surface" width="16" height="16"></canvas>
-<video id="video" playsinline muted></video>
-<input id="file" type="file" tabindex="-1">
 <script>
-// Third test, for a page opened from the Home Screen. Each step makes iOS show something of its own
-// over the page and take it away again, in case that hands the controller to the page. It also
-// records any other input the controller causes. Everything stays on this page.
-const stepSeconds = 8;
+// Fourth test. Test 3 showed that closing an iOS message box gives a Home Screen page the controller.
+// This finds out what a game needs to know: whether the message can come before the page asks for
+// controllers, whether it needs a tap first, and whether the controller survives leaving the app.
+// Everything stays on this page.
+const stepSeconds = 8, returnSeconds = 15;
 const element = id => document.getElementById(id);
-const action = element('action'), done = element('done'), menu = element('menu');
-const surface = element('surface'), video = element('video'), file = element('file');
-const display = ['fullscreen', 'standalone', 'minimal-ui'].find(mode => matchMedia(`(display-mode: ${mode})`).matches);
-const homeScreen = navigator.standalone === true || Boolean(display);
+const action = element('action');
+const homeScreen = navigator.standalone === true || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches;
 const where = homeScreen ? 'This Home Screen app' : /CriOS/.test(navigator.userAgent) ? 'Chrome'
   : /FxiOS|EdgiOS/.test(navigator.userAgent) ? 'This browser' : 'Safari';
 const press = 'Press every controller button and move both sticks.';
-const steps = [
-  { name: 'none', label: 'No touch', text: 'Do not touch the screen. ' + press },
-  { name: 'alert', label: 'Message box', button: 'Show a message', run: () => alert('Close this, then keep pressing controller buttons.'),
-    text: 'Tap the button and close the message. Then: ' + press },
-  { name: 'menu', label: 'Menu', close: true, text: 'Tap the menu below and pick Left or Right. Then: ' + press },
-  { name: 'file', label: 'File picker', button: 'Choose a file', run: chooseFile, close: true,
-    text: 'Tap the button, then cancel without choosing anything. Then: ' + press },
-  { name: 'share', label: 'Share sheet', button: 'Share', run: share, close: true,
-    text: 'Tap Share, then close the share sheet. Then: ' + press },
-  { name: 'video', label: 'Fullscreen video', button: 'Open video', run: openVideo, close: true,
-    text: 'Tap the button. If a video fills the screen, close it. Then: ' + press },
-  { name: 'motion', label: 'Permission box', button: 'Ask', run: askMotion,
-    text: 'Tap Ask. If iOS asks about motion, pick either answer. Then: ' + press },
-  { name: 'control', label: 'Control Center', close: true, closeLabel: 'Done',
-    text: 'Swipe down from the top right corner to open Control Center, close it, then tap Done. Then: ' + press },
-  { name: 'rotate', label: 'Rotated', close: true, closeLabel: 'Done',
-    text: 'Turn the phone sideways until the screen rotates, turn it back, then tap Done. Then: ' + press },
-  { name: 'lock', label: 'Locked and unlocked', text: 'Lock the phone with the side button, then unlock it. Then: ' + press },
+const phases = [
+  { label: 'Message before the page asks for controllers' },
+  { label: 'Message with no touch, after asking' },
+  { label: 'Message after a tap', tap: true },
 ];
-let index = -1, armedAt = null, finished = false, away = false, lastTouch = -Infinity;
-let pads = [], pad = null, pressed = '', hadInput = false, connected = 0, lost = 0;
-const results = [], other = {}, tried = {};
+let phase = -1, stage = 'message', armedAt = null, watching = false, away = false, returnedAt = null, pressesAtReturn = 0;
+let pads = [], pad = null, pressed = '', down = false, presses = 0, connected = 0, lost = 0, after = null, revived = null;
+const results = [], other = {};
+let lastTouch = -Infinity;
 
 const fromTouch = () => performance.now() - lastTouch < 1000;
 const note = label => { other[label] = (other[label] ?? 0) + 1; };
-const once = (target, types) => new Promise(resolve => {
-  for (const type of types) target.addEventListener(type, resolve, { once: true });
-});
+const say = text => { element('text').textContent = text; };
 
-function chooseFile() {
-  file.value = '';
-  file.click();
-  return once(file, ['cancel', 'change']).then(() => { file.value = ''; });
+function message() {
+  alert('Close this message. Then press every controller button.');
+  // The page asks for controllers only from here on.
+  watching = true;
+  armedAt = performance.now();
 }
 
-async function share() {
-  if (!navigator.share) return void (tried.share = 'missing');
-  tried.share = 'asked';
-  try { await navigator.share({ text: 'Pad test' }); tried.share = 'shown'; }
-  catch (error) { tried.share = error.name === 'AbortError' ? 'shown' : 'refused'; }
-}
-
-async function openVideo() {
-  if (!video.webkitEnterFullscreen) return void (tried.video = 'missing');
-  try {
-    const context = surface.getContext('2d');
-    setInterval(() => { context.fillStyle = Date.now() % 2 ? '#000' : '#222'; context.fillRect(0, 0, 16, 16); }, 100);
-    video.srcObject = surface.captureStream(10);
-    const closed = once(video, ['webkitendfullscreen']);
-    await video.play();
-    video.webkitEnterFullscreen();
-    tried.video = 'shown';
-    await closed;
-  } catch { tried.video = 'refused'; }
-}
-
-async function askMotion() {
-  const ask = window.DeviceMotionEvent?.requestPermission;
-  if (!ask) return void (tried.permission = 'missing');
-  try { tried.permission = await ask.call(DeviceMotionEvent); } catch { tried.permission = 'refused'; }
+function begin(number) {
+  phase = number;
+  armedAt = null;
+  action.hidden = !phases[number].tap;
+  say(`${number + 1} of ${phases.length} · ${phases[number].tap ? 'Tap the button and close the message.' : 'Close the message that appears.'} Then: ${press}`);
+  // Let the page draw before the message box covers it.
+  if (!phases[number].tap) setTimeout(message, 400);
 }
 
 function read() {
@@ -119,100 +79,99 @@ function read() {
   ]);
   pressed = inputs.join(', ');
   pad = pads[0] ?? pad;
-  hadInput ||= inputs.length > 0;
+  if (inputs.length && !down) presses++;
+  down = inputs.length > 0;
   element('live').textContent = `Live: focus ${document.hasFocus() ? 'yes' : 'no'}, controller ${pads.length ? 'seen' : 'not seen'}${pressed ? ', ' + pressed : ''}`;
 }
 
 function tick() {
+  if (!watching) return;
   read();
-  if (finished) return showReport();
-  if (pads.length) return finish(steps[index]);
-  if (armedAt === null) return;
-  const left = stepSeconds - (performance.now() - armedAt) / 1000;
-  element('count').textContent = left > 0 ? `Keep pressing: ${Math.ceil(left)} s` : '';
-  if (left > 0) return;
-  results[index] = 'no';
-  if (index + 1 < steps.length) begin(index + 1);
-  else finish();
+  if (stage === 'done') return showReport();
+  const waited = armedAt === null ? 0 : (performance.now() - armedAt) / 1000;
+  if (stage === 'message') {
+    if (pads.length) {
+      results[phase] = 'works';
+      stage = 'leave';
+      action.hidden = true;
+      element('count').textContent = '';
+      return say('It works here. Now go to the Home Screen, come back to this app, and press controller buttons again.');
+    }
+    if (armedAt === null) return;
+    element('count').textContent = `Keep pressing: ${Math.max(0, Math.ceil(stepSeconds - waited))} s`;
+    if (waited < stepSeconds) return;
+    results[phase] = 'no';
+    element('count').textContent = '';
+    return phase + 1 < phases.length ? begin(phase + 1) : finish();
+  }
+  if (stage === 'leave') {
+    if (returnedAt === null) return;
+    if (presses > pressesAtReturn) { after = 'still works'; return finish(); }
+    if ((performance.now() - returnedAt) / 1000 < returnSeconds) return;
+    after = 'stopped';
+    stage = 'revive';
+    say(`Close the message that appears. Then: ${press}`);
+    alert('Close this message. Then press every controller button.');
+    pressesAtReturn = presses;
+    armedAt = performance.now();
+    return;
+  }
+  if (presses > pressesAtReturn) { revived = 'yes'; return finish(); }
+  if (waited < stepSeconds) return;
+  revived = 'no';
+  finish();
 }
 
-function arm() {
-  if (armedAt !== null || finished) return;
-  armedAt = performance.now();
-  action.hidden = done.hidden = menu.hidden = true;
-}
-
-function begin(number) {
-  index = number;
-  const step = steps[number];
-  armedAt = step.name === 'none' ? performance.now() : null;
-  action.hidden = !step.button;
-  action.textContent = step.button ?? '';
-  menu.hidden = step.name !== 'menu';
-  menu.selectedIndex = 0;
-  // Steps iOS may not report back on get a button to say the system screen is gone.
-  done.hidden = !step.close || Boolean(step.button);
-  done.textContent = step.closeLabel ?? 'Done, it is closed';
-  away = false;
+function finish() {
+  stage = 'done';
+  watching = true;
+  action.hidden = true;
   element('count').textContent = '';
-  element('text').textContent = `${number + 1} of ${steps.length} · ${step.text}`;
-}
-
-function finish(step) {
-  finished = true;
-  if (step) results[index] = 'yes';
-  action.hidden = done.hidden = menu.hidden = true;
-  element('count').textContent = '';
-  element('text').textContent = 'Done. Please take a screenshot.';
+  say('Done. Please take a screenshot.');
   element('report').hidden = false;
   showReport();
 }
 
 function showReport() {
-  const found = results.indexOf('yes');
+  const found = results.indexOf('works');
   const others = Object.entries(other).map(([label, count]) => `${label} ×${count}`);
   const lines = [
-    found < 0 ? `${where} never saw the controller.` : `${where} saw the controller at step ${found + 1}: ${steps[found].label}.`,
-    'Other input while pressing: ' + (others.length ? others.slice(0, 10).join(', ') : 'none'),
-    steps.map(({ label }, number) => `${label} ${{ yes: '✓', no: '✗' }[results[number]] ?? '–'}`).join(' · '),
-    'Tried: ' + (Object.entries(tried).map(([name, outcome]) => `${name} ${outcome}`).join(', ') || 'nothing yet'),
-    pad ? `Controller: ${pad.id}, mapping ${pad.mapping || 'none'}, ${pad.buttons.length} buttons, ${pad.axes.length} axes, input ${hadInput ? 'read' : 'not read yet'}` : 'Controller: none',
+    found < 0 ? `${where} never saw the controller.` : `${where} saw the controller at step ${found + 1}.`,
+    ...phases.map(({ label }, number) => `${label}: ${results[number] ?? 'not needed'}`),
+    'After leaving and coming back: ' + (after ?? 'not tested'),
+    revived && 'A new message brings it back: ' + revived,
+    'Other input while pressing: ' + (others.length ? others.slice(0, 8).join(', ') : 'none'),
+    pad ? `Controller: ${pad.id}, mapping ${pad.mapping || 'none'}, presses read: ${presses}` : 'Controller: none',
     `Connected events: ${connected}, disconnected: ${lost}`,
-    `Home Screen app: ${homeScreen ? 'yes' : 'no'}, mode ${display ?? 'browser'}, https: ${isSecureContext ? 'yes' : 'no'}, controller support: ${navigator.getGamepads ? 'yes' : 'no'}`,
-    'Browser: ' + (navigator.userAgent.match(/OS [\d_]+|(?:CriOS|FxiOS|EdgiOS|Version)\/[\d.]+/g)?.join(', ') ?? 'unknown') + ' · Test 3',
-  ];
+    `Home Screen app: ${homeScreen ? 'yes' : 'no'}, controller support: ${navigator.getGamepads ? 'yes' : 'no'}`,
+    'Browser: ' + (navigator.userAgent.match(/OS [\d_]+|(?:CriOS|FxiOS|EdgiOS|Version)\/[\d.]+/g)?.join(', ') ?? 'unknown') + ' · Test 4',
+  ].filter(Boolean);
   const report = element('report');
   if (report.dataset.shown === lines.join('\n')) return;
   report.dataset.shown = lines.join('\n');
   report.replaceChildren(...lines.map(line => Object.assign(document.createElement('div'), { textContent: line })));
 }
 
-// Anything here that arrives without a touch came from the controller, or from iOS acting on its behalf.
 for (const type of ['touchstart', 'touchend', 'touchcancel'])
   addEventListener(type, () => { lastTouch = performance.now(); }, { capture: true, passive: true });
 addEventListener('keydown', event => { if (!event.repeat) note('key ' + (event.key === ' ' ? 'Space' : event.key)); }, true);
 addEventListener('click', () => { if (!fromTouch()) note('click'); }, true);
-addEventListener('pointerdown', event => { if (event.pointerType !== 'touch') note(event.pointerType + ' press'); }, true);
-addEventListener('mousemove', () => { if (!fromTouch()) note('mouse move'); }, true);
-addEventListener('wheel', () => note('scroll'), { capture: true, passive: true });
-addEventListener('gamepadconnected', () => connected++);
-addEventListener('gamepaddisconnected', () => lost++);
-
-action.addEventListener('click', async () => {
-  if (finished || armedAt !== null) return;
-  const step = steps[index];
+action.addEventListener('click', () => {
+  if (stage !== 'message' || armedAt !== null) return;
   action.hidden = true;
-  done.hidden = !step.close;
-  try { await step.run(); } catch { /* The step still counts. */ }
-  if (steps[index] === step) arm();
+  message();
 });
-done.addEventListener('click', arm);
-menu.addEventListener('change', arm);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') away = true;
-  else if (away && steps[index]?.name === 'lock') arm();
+  if (document.visibilityState === 'hidden') away = stage === 'leave';
+  else if (away && returnedAt === null) { returnedAt = performance.now(); pressesAtReturn = presses; }
 });
-
+// Listening for these events also counts as asking for controllers, so it waits for the first message.
+function listen() {
+  if (!watching) return setTimeout(listen, 50);
+  addEventListener('gamepadconnected', () => connected++);
+  addEventListener('gamepaddisconnected', () => lost++);
+}
+listen();
 begin(0);
 setInterval(tick, 30);
 </script>
