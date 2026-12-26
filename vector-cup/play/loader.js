@@ -156,6 +156,9 @@ async function retry(operation) {
   }
 }
 
+// The game replaces these with the player's language as soon as it knows it.
+let updateTexts = { title: 'A new version is available', detail: 'Reload the game to get the latest version.', button: 'Reload game' };
+
 function reloadButton() {
   const button = document.createElement('button');
   button.type = 'button';
@@ -174,10 +177,12 @@ function showRecovery(outdated = false, startup = true, stopped = null) {
   panel.className = startup ? 'release-recovery' : 'release-recovery release-update';
   panel.setAttribute('role', startup ? 'alert' : 'status');
   const title = document.createElement('h2');
-  title.textContent = outdated ? 'A new version is available' : stopped ? 'Miso Ball stopped' : 'Miso Ball could not load';
+  title.textContent = outdated ? updateTexts.title : stopped ? 'Miso Ball stopped' : 'Miso Ball could not load';
   const detail = document.createElement('p');
-  detail.textContent = outdated ? 'Reload the game to get the latest version.' : stopped ?? 'Check your connection and reload the game.';
-  panel.append(title, detail, reloadButton());
+  detail.textContent = outdated ? updateTexts.detail : stopped ?? 'Check your connection and reload the game.';
+  const button = reloadButton();
+  if (outdated) button.textContent = updateTexts.button;
+  panel.append(title, detail, button);
   if (startup) document.querySelector('#game').replaceChildren(panel);
   else document.body.append(panel);
 }
@@ -216,14 +221,52 @@ async function installedRelease() {
   } catch { /* Storage can be unavailable or cleared by the phone. */ }
 }
 
-async function fetchRelease() {
+async function fetchRelease(cache = 'no-store') {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 10000);
   try {
-    const response = await fetch(releaseUrl, { cache: 'no-store', signal: abort.signal });
+    const response = await fetch(releaseUrl, { cache, signal: abort.signal });
     if (!response.ok) throw new Error('The release could not be downloaded.');
     return await response.json();
   } finally { clearTimeout(timer); }
+}
+
+// Tells the game whether a newer release has been published since this page was opened. The server only refuses pages
+// with another match protocol, and an old page cannot load anything it has not loaded yet: a match would never start.
+function watchRelease(version, offline) {
+  let checking = false, newer = false, checkedAt = -Infinity, shown = false;
+  return {
+    get checking() { return checking; },
+    get newer() { return newer; },
+    found() { newer = true; },
+    // Not knowing never keeps anyone from playing, so a failed check changes nothing.
+    check(maxAge) {
+      if (offline || checking || newer || performance.now() - checkedAt < maxAge) return;
+      checking = true;
+      // An unchanged file costs no download: the browser asks whether its copy is still the newest.
+      fetchRelease('no-cache').then(published => {
+        if (/^[a-f0-9]{32}$/.test(published?.version) && published.version !== version) newer = true;
+      }).catch(() => {}).finally(() => { checking = false; checkedAt = performance.now(); });
+    },
+    speak(title, detail, button) {
+      updateTexts = { title, detail, button };
+      const panel = document.querySelector('#release-recovery.release-update');
+      if (!panel) return;
+      panel.querySelector('h2').textContent = title;
+      panel.querySelector('p').textContent = detail;
+      panel.querySelector('button').textContent = button;
+    },
+    // Only takes away what it showed itself. A box about a file that failed to load stays.
+    show(on) {
+      if (on === shown) return;
+      shown = on;
+      if (!on) document.querySelector('#release-recovery[data-lobby]')?.remove();
+      else if (!document.getElementById('release-recovery')) {
+        showRecovery(true, false);
+        document.getElementById('release-recovery').dataset.lobby = '';
+      }
+    },
+  };
 }
 
 async function readRelease() {
@@ -414,6 +457,7 @@ async function loadSoccer() {
   const diagnostics = window.soccerDiagnostics;
   const access = { version, keyBytes, split: release.split };
   let outdated = false, startupFailed = false;
+  const updates = window.soccerRelease = watchRelease(version, offlineLaunch);
   window.soccerShowRecovery = () => {
     startupFailed = true;
     window.soccerLoadingPresented?.();
@@ -457,7 +501,9 @@ async function loadSoccer() {
     const published = data?.assetDiagnostic?.publishedVersion;
     if (data?.assetDiagnostic?.releaseVersion === version && published && published !== version) {
       outdated = true;
-      showRecovery(true, startupFailed);
+      updates.found();
+      // A match goes on without its next song, so nothing covers it. The lobby shows the box by itself.
+      if (startupFailed || !data.assetDiagnostic.assetPath?.startsWith('StreamingAssets/Soccer/music/')) showRecovery(true, startupFailed);
     }
     if (data?.releaseKey === version && ports[0]) {
       // Safari cannot clone a CryptoKey from a page to its service worker.
