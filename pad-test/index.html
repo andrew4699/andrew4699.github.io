@@ -2,25 +2,24 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; manifest-src 'self'">
 <meta name="robots" content="noindex">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Pad Test 2">
-<title>Pad Test 2</title>
+<link rel="manifest" href="manifest.webmanifest">
+<title>Pad Test 3</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; }
   body { background: #171514; color: #fff; font: 600 clamp(16px, 5vmin, 23px)/1.35 system-ui; touch-action: manipulation; -webkit-user-select: none; user-select: none; }
   main { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 0.7em; padding: 20px; box-sizing: border-box; text-align: center; }
   #count { font-size: 0.8em; opacity: 0.7; min-height: 1.4em; }
-  button, input { font: inherit; padding: 14px; width: 80%; margin: 0 auto; border: 0; border-radius: 10px; box-sizing: border-box; }
+  button, select { font: inherit; padding: 14px; width: 80%; margin: 0 auto; border: 0; border-radius: 10px; box-sizing: border-box; }
   button { background: #ff9e39; color: #211911; }
-  input { -webkit-user-select: text; user-select: text; text-align: center; }
-  #report { font-size: 0.62em; font-weight: 500; text-align: left; margin: 0 auto; }
+  #done { background: #d8d2cc; }
+  #report { font-size: 0.6em; font-weight: 500; text-align: left; margin: 0 auto; }
   #report div { padding: 2px 0; }
   #report div:first-child { font-weight: 700; font-size: 1.15em; }
   #live { font-size: 0.62em; font-weight: 500; opacity: 0.85; }
-  #surface, #video { position: fixed; left: 0; bottom: 0; width: 2px; height: 2px; opacity: 0.01; pointer-events: none; }
+  #surface, #video, #file { position: fixed; left: 0; bottom: 0; width: 2px; height: 2px; opacity: 0.01; pointer-events: none; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -29,89 +28,87 @@
   <div id="count"></div>
   <div id="text"></div>
   <button id="action" type="button" hidden></button>
-  <input id="field" placeholder="Tap here" hidden>
+  <select id="menu" hidden><option>Pick one</option><option>Left</option><option>Right</option></select>
+  <button id="done" type="button" hidden>Done, it is closed</button>
   <div id="report" hidden></div>
   <div id="live"></div>
 </main>
 <canvas id="surface" width="16" height="16"></canvas>
 <video id="video" playsinline muted></video>
+<input id="file" type="file" tabindex="-1">
 <script>
-// Tries everything a web page can do to receive a game controller on an iPhone, one step at a time,
-// and records any other input the controller causes. Everything stays on this page: the policy
-// above blocks every request.
+// Third test, for a page opened from the Home Screen. Each step makes iOS show something of its own
+// over the page and take it away again, in case that hands the controller to the page. It also
+// records any other input the controller causes. Everything stays on this page.
 const stepSeconds = 8;
-const saved = 'pad-test-2';
 const element = id => document.getElementById(id);
-const action = element('action'), field = element('field'), surface = element('surface'), video = element('video');
-const homeScreen = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const action = element('action'), done = element('done'), menu = element('menu');
+const surface = element('surface'), video = element('video'), file = element('file');
+const display = ['fullscreen', 'standalone', 'minimal-ui'].find(mode => matchMedia(`(display-mode: ${mode})`).matches);
+const homeScreen = navigator.standalone === true || Boolean(display);
 const where = homeScreen ? 'This Home Screen app' : /CriOS/.test(navigator.userAgent) ? 'Chrome'
   : /FxiOS|EdgiOS/.test(navigator.userAgent) ? 'This browser' : 'Safari';
 const press = 'Press every controller button and move both sticks.';
 const steps = [
   { name: 'none', label: 'No touch', text: 'Do not touch the screen. ' + press },
-  { name: 'tap', label: 'Tap', button: 'Tap here', text: 'Tap the button. Then: ' + press },
-  { name: 'field', label: 'Keyboard open', text: 'Tap the white box so the keyboard opens. Then: ' + press },
-  { name: 'media', label: 'Sound and video', button: 'Start', run: startMedia, text: 'Tap Start. It may pause music on the phone. Then: ' + press },
-  { name: 'locks', label: 'Screen and pointer locks', button: 'Lock', run: requestLocks, text: 'Tap Lock. Then: ' + press },
-  { name: 'away', label: 'Left and came back', text: 'Go to the Home Screen, then come back to this page. Then: ' + press },
-  { name: 'reload', label: 'Reloaded', button: 'Reload', run: reload, text: 'Tap Reload. Then do not touch the screen. ' + press },
-  { name: 'reconnect', label: 'Controller reconnected', button: 'It has reconnected',
-    text: 'Turn the controller off and on: hold PS until its light goes out, then press PS. Once it has reconnected, tap the button. Then: ' + press },
+  { name: 'alert', label: 'Message box', button: 'Show a message', run: () => alert('Close this, then keep pressing controller buttons.'),
+    text: 'Tap the button and close the message. Then: ' + press },
+  { name: 'menu', label: 'Menu', close: true, text: 'Tap the menu below and pick Left or Right. Then: ' + press },
+  { name: 'file', label: 'File picker', button: 'Choose a file', run: chooseFile, close: true,
+    text: 'Tap the button, then cancel without choosing anything. Then: ' + press },
+  { name: 'share', label: 'Share sheet', button: 'Share', run: share, close: true,
+    text: 'Tap Share, then close the share sheet. Then: ' + press },
+  { name: 'video', label: 'Fullscreen video', button: 'Open video', run: openVideo, close: true,
+    text: 'Tap the button. If a video fills the screen, close it. Then: ' + press },
+  { name: 'motion', label: 'Permission box', button: 'Ask', run: askMotion,
+    text: 'Tap Ask. If iOS asks about motion, pick either answer. Then: ' + press },
+  { name: 'control', label: 'Control Center', close: true, closeLabel: 'Done',
+    text: 'Swipe down from the top right corner to open Control Center, close it, then tap Done. Then: ' + press },
+  { name: 'rotate', label: 'Rotated', close: true, closeLabel: 'Done',
+    text: 'Turn the phone sideways until the screen rotates, turn it back, then tap Done. Then: ' + press },
+  { name: 'lock', label: 'Locked and unlocked', text: 'Lock the phone with the side button, then unlock it. Then: ' + press },
 ];
 let index = -1, armedAt = null, finished = false, away = false, lastTouch = -Infinity;
-let pads = [], pad = null, pressed = '', hadInput = false, connected = 0, lost = 0, audio = null;
-let results = [], other = {}, tried = {};
+let pads = [], pad = null, pressed = '', hadInput = false, connected = 0, lost = 0;
+const results = [], other = {}, tried = {};
 
-const wait = ms => new Promise(done => setTimeout(done, ms));
 const fromTouch = () => performance.now() - lastTouch < 1000;
 const note = label => { other[label] = (other[label] ?? 0) + 1; };
+const once = (target, types) => new Promise(resolve => {
+  for (const type of types) target.addEventListener(type, resolve, { once: true });
+});
 
-function startMedia() {
-  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* Optional. */ }
-  try {
-    audio = new (window.AudioContext ?? window.webkitAudioContext)();
-    const tone = audio.createOscillator(), volume = audio.createGain();
-    volume.gain.value = 0.0001;
-    tone.connect(volume).connect(audio.destination);
-    tone.start();
-    audio.resume();
-  } catch { /* Reported below. */ }
+function chooseFile() {
+  file.value = '';
+  file.click();
+  return once(file, ['cancel', 'change']).then(() => { file.value = ''; });
+}
+
+async function share() {
+  if (!navigator.share) return void (tried.share = 'missing');
+  tried.share = 'asked';
+  try { await navigator.share({ text: 'Pad test' }); tried.share = 'shown'; }
+  catch (error) { tried.share = error.name === 'AbortError' ? 'shown' : 'refused'; }
+}
+
+async function openVideo() {
+  if (!video.webkitEnterFullscreen) return void (tried.video = 'missing');
   try {
     const context = surface.getContext('2d');
-    setInterval(() => { context.fillStyle = Date.now() % 2 ? '#000' : '#111'; context.fillRect(0, 0, 16, 16); }, 100);
+    setInterval(() => { context.fillStyle = Date.now() % 2 ? '#000' : '#222'; context.fillRect(0, 0, 16, 16); }, 100);
     video.srcObject = surface.captureStream(10);
-    video.play().catch(() => {});
-  } catch { /* Reported below. */ }
-  return wait(700).then(() => {
-    tried.sound = audio?.state === 'running' ? 'on' : 'refused';
-    tried.video = video.srcObject && !video.paused ? 'on' : 'refused';
-  });
+    const closed = once(video, ['webkitendfullscreen']);
+    await video.play();
+    video.webkitEnterFullscreen();
+    tried.video = 'shown';
+    await closed;
+  } catch { tried.video = 'refused'; }
 }
 
-function requestLocks() {
-  const root = document.documentElement;
-  // Each request starts inside the tap, as browsers require.
-  const requests = [
-    ['pointer lock', surface, 'requestPointerLock', []],
-    ['fullscreen', root, root.requestFullscreen ? 'requestFullscreen' : 'webkitRequestFullscreen', []],
-    ['rotation lock', screen.orientation, 'lock', [screen.orientation?.type]],
-    ['keyboard lock', navigator.keyboard, 'lock', []],
-    ['wake lock', navigator.wakeLock, 'request', ['screen']],
-  ].map(async ([name, target, method, parameters]) => {
-    if (typeof target?.[method] !== 'function') return void (tried[name] = 'missing');
-    tried[name] = 'no answer';
-    try {
-      await target[method](...parameters);
-      tried[name] = name !== 'pointer lock' || document.pointerLockElement ? 'on' : 'refused';
-    } catch { tried[name] = 'refused'; }
-  });
-  return Promise.race([Promise.all(requests), wait(1500)]);
-}
-
-function reload() {
-  sessionStorage.setItem(saved, JSON.stringify({ index, results, other, tried, connected, lost }));
-  location.reload();
-  return new Promise(() => {});
+async function askMotion() {
+  const ask = window.DeviceMotionEvent?.requestPermission;
+  if (!ask) return void (tried.permission = 'missing');
+  try { tried.permission = await ask.call(DeviceMotionEvent); } catch { tried.permission = 'refused'; }
 }
 
 function read() {
@@ -139,23 +136,32 @@ function tick() {
   else finish();
 }
 
-function begin(number, reloaded) {
+function arm() {
+  if (armedAt !== null || finished) return;
+  armedAt = performance.now();
+  action.hidden = done.hidden = menu.hidden = true;
+}
+
+function begin(number) {
   index = number;
   const step = steps[number];
-  armedAt = step.name === 'none' || reloaded ? performance.now() : null;
-  action.hidden = !step.button || Boolean(reloaded);
+  armedAt = step.name === 'none' ? performance.now() : null;
+  action.hidden = !step.button;
   action.textContent = step.button ?? '';
-  field.blur();
-  field.hidden = step.name !== 'field';
+  menu.hidden = step.name !== 'menu';
+  menu.selectedIndex = 0;
+  // Steps iOS may not report back on get a button to say the system screen is gone.
+  done.hidden = !step.close || Boolean(step.button);
+  done.textContent = step.closeLabel ?? 'Done, it is closed';
+  away = false;
   element('count').textContent = '';
-  element('text').textContent = `${number + 1} of ${steps.length} · ${reloaded ? 'Reloaded. Do not touch the screen. ' + press : step.text}`;
+  element('text').textContent = `${number + 1} of ${steps.length} · ${step.text}`;
 }
 
 function finish(step) {
   finished = true;
   if (step) results[index] = 'yes';
-  action.hidden = field.hidden = true;
-  field.blur();
+  action.hidden = done.hidden = menu.hidden = true;
   element('count').textContent = '';
   element('text').textContent = 'Done. Please take a screenshot.';
   element('report').hidden = false;
@@ -172,8 +178,8 @@ function showReport() {
     'Tried: ' + (Object.entries(tried).map(([name, outcome]) => `${name} ${outcome}`).join(', ') || 'nothing yet'),
     pad ? `Controller: ${pad.id}, mapping ${pad.mapping || 'none'}, ${pad.buttons.length} buttons, ${pad.axes.length} axes, input ${hadInput ? 'read' : 'not read yet'}` : 'Controller: none',
     `Connected events: ${connected}, disconnected: ${lost}`,
-    `Home Screen app: ${homeScreen ? 'yes' : 'no'}, https: ${isSecureContext ? 'yes' : 'no'}, controller support: ${navigator.getGamepads ? 'yes' : 'no'}`,
-    'Browser: ' + (navigator.userAgent.match(/OS [\d_]+|(?:CriOS|FxiOS|EdgiOS|Version)\/[\d.]+/g)?.join(', ') ?? 'unknown') + ' · Test 2',
+    `Home Screen app: ${homeScreen ? 'yes' : 'no'}, mode ${display ?? 'browser'}, https: ${isSecureContext ? 'yes' : 'no'}, controller support: ${navigator.getGamepads ? 'yes' : 'no'}`,
+    'Browser: ' + (navigator.userAgent.match(/OS [\d_]+|(?:CriOS|FxiOS|EdgiOS|Version)\/[\d.]+/g)?.join(', ') ?? 'unknown') + ' · Test 3',
   ];
   const report = element('report');
   if (report.dataset.shown === lines.join('\n')) return;
@@ -186,7 +192,6 @@ for (const type of ['touchstart', 'touchend', 'touchcancel'])
   addEventListener(type, () => { lastTouch = performance.now(); }, { capture: true, passive: true });
 addEventListener('keydown', event => { if (!event.repeat) note('key ' + (event.key === ' ' ? 'Space' : event.key)); }, true);
 addEventListener('click', () => { if (!fromTouch()) note('click'); }, true);
-addEventListener('focusin', () => { if (!fromTouch()) note('focus move'); }, true);
 addEventListener('pointerdown', event => { if (event.pointerType !== 'touch') note(event.pointerType + ' press'); }, true);
 addEventListener('mousemove', () => { if (!fromTouch()) note('mouse move'); }, true);
 addEventListener('wheel', () => note('scroll'), { capture: true, passive: true });
@@ -195,20 +200,20 @@ addEventListener('gamepaddisconnected', () => lost++);
 
 action.addEventListener('click', async () => {
   if (finished || armedAt !== null) return;
+  const step = steps[index];
   action.hidden = true;
-  try { await steps[index].run?.(); } catch { /* The step still counts. */ }
-  armedAt = performance.now();
+  done.hidden = !step.close;
+  try { await step.run(); } catch { /* The step still counts. */ }
+  if (steps[index] === step) arm();
 });
-field.addEventListener('focus', () => { if (steps[index]?.name === 'field') armedAt ??= performance.now(); });
+done.addEventListener('click', arm);
+menu.addEventListener('change', arm);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') away = true;
-  else if (away && steps[index]?.name === 'away') armedAt ??= performance.now();
+  else if (away && steps[index]?.name === 'lock') arm();
 });
 
-const resumed = JSON.parse(sessionStorage.getItem(saved) ?? 'null');
-sessionStorage.removeItem(saved);
-if (resumed) ({ results, other, tried, connected, lost } = resumed);
-begin(resumed ? resumed.index : 0, Boolean(resumed));
+begin(0);
 setInterval(tick, 30);
 </script>
 </body>
