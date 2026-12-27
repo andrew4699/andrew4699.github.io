@@ -2,7 +2,7 @@ const prefix = new URL('runtime/', self.registration.scope).pathname;
 const offlineScope = new URL('./', self.registration.scope);
 const offlineCachePrefix = `MisoOffline:${offlineScope.pathname}:`;
 // The packager stamps the exact worker source, independently of the page's release.
-const workerStamp = '4944b8a6e5a967a810d937f176e9f044';
+const workerStamp = '51825306c01414ee34021c194fd69971';
 const isVersion = value => typeof value === 'string' && /^[a-f0-9]{32}(?![\s\S])/.test(value);
 const workerVersion = isVersion(workerStamp) ? workerStamp : undefined;
 
@@ -39,16 +39,31 @@ function shellFile(url, request) {
   return shellFiles.has(file) ? file : undefined;
 }
 
+// Nothing here may wait for ever: the browser shows a blank page with a spinner until the page itself is answered.
+function withinMs(promise, ms) {
+  let timer;
+  return Promise.race([promise, new Promise(resolve => { timer = setTimeout(resolve, ms); })]).finally(() => clearTimeout(timer));
+}
+
+const shellWaitMs = [6_000, 20_000], installedShellWaitMs = 3_000;
+async function fetchShell(request, ms, cache) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), ms);
+  try { return { response: await fetch(request, { signal: abort.signal, ...(cache && { cache }) }) }; }
+  catch (failed) { return { failed, stalled: abort.signal.aborted }; }
+  finally { clearTimeout(timer); }
+}
+
 async function serveShell(request, file) {
-  let response, failed;
-  try { response = await fetch(request); }
-  catch (error) { failed = error; }
+  let { response, failed, stalled } = await fetchShell(request, shellWaitMs[0]);
   if (response && response.status < 500) return response;
-  const cached = await installedShell(file);
+  const cached = await withinMs(installedShell(file), installedShellWaitMs);
   if (cached) {
     response?.body?.cancel().catch(() => {});
     return cached;
   }
+  // A new request gets past a connection or a cache entry that never answers.
+  if (stalled) ({ response, failed } = await fetchShell(request, shellWaitMs[1], 'reload'));
   if (response) return response;
   throw failed;
 }
@@ -118,7 +133,25 @@ const contentTypes = {
   m4a: 'audio/mp4',
 };
 
-self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
+// Ask the network for the page and its scripts at the same time as this worker. A worker that is slow to start or
+// has stopped answering then no longer holds up the page. The worker's answer still counts when the network fails.
+function raceShell(event) {
+  if (!event.addRoutes) return;
+  const source = 'race-network-and-fetch-handler';
+  const scripts = [...shellFiles].filter(file => file.endsWith('.js'));
+  return event.addRoutes([
+    { condition: { requestMode: 'navigate' }, source },
+    // This worker never answers for release.json, so the page need not wait for it either.
+    { condition: { urlPattern: new URL('release.json', offlineScope).href }, source: 'network' },
+    ...scripts.map(file => ({ condition: { urlPattern: new URL(file, offlineScope).href, requestMethod: 'GET' }, source })),
+  ]);
+}
+
+self.addEventListener('install', event => {
+  // The worker does the same work without these rules, so a browser that refuses them still installs it.
+  try { event.waitUntil(Promise.resolve(raceShell(event)).catch(() => {})); } catch { }
+  event.waitUntil(self.skipWaiting());
+});
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
 
 // Each unlocked page seeds its own release. Keep only a bounded, in-memory cache
