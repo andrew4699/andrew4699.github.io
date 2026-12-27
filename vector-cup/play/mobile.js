@@ -269,7 +269,8 @@ function installMobileViewport() {
   }
   function changed() {
     viewportChanged();
-    button.hidden = (!supported() && !installGuide()) || Boolean(fullscreen()) || installed();
+    // A Home Screen app on iPhone or iPad gets its controller after a touch. Until then, offer something to tap.
+    button.hidden = !window.soccerControllersHeld && ((!supported() && !installGuide()) || Boolean(fullscreen()) || installed());
     if (button.hidden || !installGuide()) hideGuide();
     button.setAttribute('aria-label', installGuide() ? 'Play fullscreen from Home Screen' : 'Enter fullscreen');
     if (installGuide()) {
@@ -284,11 +285,14 @@ function installMobileViewport() {
   document.addEventListener('fullscreenchange', changed);
   document.addEventListener('webkitfullscreenchange', changed);
   window.addEventListener('pageshow', changed);
+  window.addEventListener('soccercontrollersready', changed);
   changed();
   if (!fullscreen() && !installed()) lockLandscape();
   button.addEventListener('click', async event => {
     event.stopPropagation();
     if (!event.isTrusted || pending || button.hidden || navigator.userActivation?.isActive === false) return;
+    // In the Home Screen app the touch itself is all the button is for.
+    if (installed()) return;
     if (installGuide()) {
       for (const img of guide.querySelectorAll('img[data-src]')) {
         img.src = img.dataset.src;
@@ -422,3 +426,37 @@ function configureSoccerCanvas(canvas, config) {
   config.devicePixelRatio = pixelRatio;
   return watchMobileCanvas(canvas, pixelRatio);
 }
+
+// A Home Screen app on iPhone or iPad only receives controllers if the player has touched the screen
+// before the page first asks for them. Unity asks as it starts, so its requests wait for a touch.
+function holdControllersUntilTouch() {
+  if (navigator.standalone !== true || !navigator.getGamepads || window.soccerControllersHeld) return;
+  window.soccerControllersHeld = true;
+  const held = [];
+  const forControllers = type => type === 'gamepadconnected' || type === 'gamepaddisconnected';
+  const { addEventListener: add, removeEventListener: remove } = window;
+  Object.defineProperty(navigator, 'getGamepads', { configurable: true, writable: true, value: () => [] });
+  window.addEventListener = function (type, ...rest) {
+    if (forControllers(type)) held.push([type, ...rest]);
+    else add.call(this ?? window, type, ...rest);
+  };
+  window.removeEventListener = function (type, listener, ...rest) {
+    if (!forControllers(type)) return remove.call(this ?? window, type, listener, ...rest);
+    const index = held.findIndex(entry => entry[0] === type && entry[1] === listener);
+    if (index >= 0) held.splice(index, 1);
+  };
+  function release() {
+    delete navigator.getGamepads;
+    delete window.addEventListener;
+    delete window.removeEventListener;
+    for (const entry of held) window.addEventListener(...entry);
+    window.soccerControllersHeld = false;
+    window.dispatchEvent(new Event('soccercontrollersready'));
+  }
+  add.call(window, 'touchend', function touched() {
+    remove.call(window, 'touchend', touched, true);
+    // iOS needs a moment after the touch before the page counts as the active window.
+    setTimeout(release, 400);
+  }, true);
+}
+holdControllersUntilTouch();
