@@ -11,8 +11,8 @@ const yarnRounds = 4, yarnStepMs = 150, yarnAway = 160;
 const yarnRunsOut = [
   { hold: 400, frame: 12 }, { hold: 500, frame: 30 }, { hold: 500, frame: 31 }, { hold: 1000, frame: 32 },
   { hold: 2200, frame: 33, label: 'OUT OF YARN' },
-  { hold: 1200, frame: 34, from: 0, to: yarnAway, label: 'GETTING MORE' },
-  { hold: 1000, frame: null, label: 'GETTING MORE' },
+  { hold: 1200, frame: 34, from: 0, to: yarnAway, label: 'GETTING MORE…' },
+  { hold: 1000, frame: null, label: 'GETTING MORE…' },
   { hold: 1200, frame: 24, from: yarnAway, to: 0, back: true }, { hold: 300, frame: 24, back: true },
 ];
 
@@ -35,9 +35,9 @@ function yarnAnimation() {
     }
   }
   const duration = shots.reduce((total, { hold }) => total + hold, 0);
-  const atlas = [], box = [], labels = { 'LOADING': [], 'OUT OF YARN': [], 'GETTING MORE': [] };
+  const atlas = [], box = [], labels = { 'LOADING…': [], 'OUT OF YARN': [], 'GETTING MORE…': [] };
   let elapsed = 0;
-  for (const { hold, frame, from = 0, to = 0, hop = 0, back, label = 'LOADING' } of shots) {
+  for (const { hold, frame, from = 0, to = 0, hop = 0, back, label = 'LOADING…' } of shots) {
     const start = elapsed / duration, end = Math.min(1, (elapsed += hold) / duration);
     const x = -((frame ?? 0) % 6 * 132 + 2) / 792 * 100, y = -(Math.floor((frame ?? 0) / 6) * 132 + 2) / 792 * 100;
     const place = shift => `translate(${shift}%, ${hop}%) scaleX(${back ? -1 : 1})`;
@@ -53,16 +53,16 @@ function yarnAnimation() {
   return { duration, atlas, box, labels };
 }
 
-function showLoading(screen, assetRoot, onClose) {
+function showLoading(screen, imageAddress, onClose) {
   const splash = document.createElement('div');
   splash.id = 'soccer-loading';
   splash.setAttribute('role', 'status');
   const art = new Image();
   art.className = 'loading-art';
   art.alt = '';
-  art.src = assetRoot + 'Build/Loading/PawSave.png';
   const status = document.createElement('div');
   status.className = 'loading-status';
+  status.hidden = true;
   const { duration, atlas: frames, box, labels } = yarnAnimation();
   const label = document.createElement('div');
   label.className = 'loading-label';
@@ -71,7 +71,7 @@ function showLoading(screen, assetRoot, onClose) {
     line.textContent = text;
     line.style.opacity = keyframes[0].opacity;
     // A screen reader only needs to hear that the game is loading.
-    if (text !== 'LOADING') line.setAttribute('aria-hidden', 'true');
+    if (text !== 'LOADING…') line.setAttribute('aria-hidden', 'true');
     label.append(line);
     return { line, keyframes };
   });
@@ -79,7 +79,6 @@ function showLoading(screen, assetRoot, onClose) {
   yarn.className = 'loading-yarn';
   const atlas = new Image();
   atlas.alt = '';
-  atlas.src = assetRoot + 'Build/Loading/MisoYarnLoader.png';
   yarn.append(atlas);
   const progress = document.createElement('span');
   progress.className = 'loading-progress';
@@ -104,7 +103,16 @@ function showLoading(screen, assetRoot, onClose) {
 
   atlas.style.transform = frames[0].transform;
 
-  const ready = Promise.allSettled([art.decode(), atlas.decode()]).then(() => {
+  let closed = false;
+  async function loadImage(image, name) {
+    const address = await imageAddress('Build/Loading/' + name);
+    if (closed) { URL.revokeObjectURL(address); return; }
+    image.src = address;
+    await image.decode();
+  }
+
+  const artReady = loadImage(art, 'PawSave.png').finally(() => { status.hidden = false; });
+  const ready = Promise.allSettled([artReady, loadImage(atlas, 'MisoYarnLoader.png')]).then(() => {
     if (!splash.isConnected) return;
     // Transform animation can continue on the compositor during WebAssembly startup.
     const timing = { duration, iterations: Infinity };
@@ -120,9 +128,12 @@ function showLoading(screen, assetRoot, onClose) {
     });
   });
   function close() {
+    if (closed) return;
+    closed = true;
     try { onClose?.(); } catch { /* Optional shader cleanup must not delay the handoff. */ }
     observer.disconnect();
     splash.remove();
+    for (const image of [art, atlas]) URL.revokeObjectURL(image.src);
     delete window.soccerLoadingPresented;
   }
   window.soccerLoadingPresented = close;
@@ -177,7 +188,7 @@ function showRecovery(outdated = false, startup = true, stopped = null) {
   panel.className = startup ? 'release-recovery' : 'release-recovery release-update';
   panel.setAttribute('role', startup ? 'alert' : 'status');
   const title = document.createElement('h2');
-  title.textContent = outdated ? updateTexts.title : stopped ? 'Miso Ball stopped' : 'Miso Ball could not load';
+  title.textContent = outdated ? updateTexts.title : stopped ? 'Miso Ball stopped' : 'Miso Ball couldn’t load';
   const detail = document.createElement('p');
   detail.textContent = outdated ? updateTexts.detail : stopped ?? 'Check your connection and reload the game.';
   const button = reloadButton();
@@ -286,7 +297,7 @@ async function readRelease() {
 
 // Save the authenticated ciphertext parts, rather than Unity's decoded runtime
 // responses. A version becomes launchable only after its entire install is ready.
-async function downloadOfflineRelease(descriptor, release, key, progress) {
+async function downloadOfflineRelease(descriptor, release, key, pieceKey, progress) {
   const { version, manifest } = descriptor;
   async function checkPublished() {
     const published = await fetchRelease();
@@ -298,6 +309,7 @@ async function downloadOfflineRelease(descriptor, release, key, progress) {
   const cache = await caches.open(offlineCachePrefix + version);
   const parts = release.offlineAssets.flatMap(path => {
     const info = release.split[path];
+    if (info?.pieces) return info.pieces.map(id => ({ piece: 'encrypted/pieces/' + id, name: id }));
     const count = info?.parts ?? 1;
     const multipart = count > 1 || info?.chunkBytes;
     return Array.from({ length: count }, (_, part) => ({
@@ -308,26 +320,35 @@ async function downloadOfflineRelease(descriptor, release, key, progress) {
   const total = parts.length + offlineShell.length + 1;
   function advance() { progress(Math.floor(++complete * 100 / total)); }
 
-  for (const { path, suffix, name } of parts) {
-    const asset = new URL('encrypted/' + path.split('/').map(encodeURIComponent).join('/') + '.enc' + suffix, offlineScope);
-    asset.searchParams.set('v', version);
+  for (const { path, suffix, name, piece } of parts) {
+    const asset = new URL(piece ?? 'encrypted/' + path.split('/').map(encodeURIComponent).join('/') + '.enc' + suffix, offlineScope);
+    if (!piece) asset.searchParams.set('v', version);
     const previous = await cache.match(asset);
     if (previous) {
       previous.body?.cancel().catch(() => {});
     } else {
-      const sealed = await retry(async () => {
+      const download = mode => retry(async () => {
         const abort = new AbortController();
         const timer = setTimeout(() => abort.abort(), 120000);
         try {
-          const response = await fetch(asset, { cache: 'no-store', signal: abort.signal });
+          const response = await fetch(asset, { cache: mode, signal: abort.signal });
           if (!response.ok) throw new Error('An offline asset could not be downloaded.');
           return new Uint8Array(await response.arrayBuffer());
         } finally { clearTimeout(timer); }
       });
       // Verify each part before storing it. A deployment can replace a file at
       // its public URL even while an older version is still running.
-      await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12),
-        additionalData: new TextEncoder().encode(name) }, key, sealed.subarray(12));
+      const verify = sealed => crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12),
+        additionalData: new TextEncoder().encode(name) }, piece ? pieceKey : key, sealed.subarray(12)).then(() => sealed);
+      let sealed;
+      if (piece) {
+        // An unchanged piece is already here: from the version installed before, or from starting this one.
+        try {
+          const kept = await caches.match(asset);
+          sealed = await verify(kept ? new Uint8Array(await kept.arrayBuffer()) : await download('force-cache'));
+        } catch { /* A damaged copy is replaced below. */ }
+      }
+      sealed ??= await verify(await download('no-store'));
       await cache.put(asset, new Response(sealed));
     }
     advance();
@@ -361,7 +382,7 @@ async function downloadOfflineRelease(descriptor, release, key, progress) {
   }
 }
 
-async function configureOfflineInstall(descriptor, release, key, offlineLaunch) {
+async function configureOfflineInstall(descriptor, release, key, pieceKey, offlineLaunch) {
   if (!window.caches || !Array.isArray(release.offlineAssets) || !release.offlineAssets.length) return;
   const saved = await installedRelease();
   let status = saved?.version === descriptor.version ? 1 : 0;
@@ -375,7 +396,7 @@ async function configureOfflineInstall(descriptor, release, key, offlineLaunch) 
       try { await navigator.storage?.persist?.(); } catch { /* Best-effort storage is still usable. */ }
       const install = async () => {
         if ((await installedRelease())?.version === descriptor.version) return;
-        await downloadOfflineRelease(descriptor, release, key, percent => { status = 100 + percent; });
+        await downloadOfflineRelease(descriptor, release, key, pieceKey, percent => { status = 100 + percent; });
       };
       // Serialize installs from multiple open tabs when the browser supports Web Locks.
       if (navigator.locks) await navigator.locks.request(offlineIndex, install);
@@ -399,6 +420,18 @@ function waitFor(target, event, ready) {
   }), 12000, 'The game worker did not start.').finally(() => target.removeEventListener(event, check));
 }
 
+// The mark goes once a load has its worker again, so a page that never gets one reloads a single time.
+const reloadMark = 'miso-reloaded-for-worker';
+function reloadOnce() {
+  try {
+    if (sessionStorage.getItem(reloadMark)) return false;
+    sessionStorage.setItem(reloadMark, '1');
+    if (!sessionStorage.getItem(reloadMark)) return false;
+  } catch { return false; }
+  location.reload();
+  return true;
+}
+
 async function activeWorker(offlineLaunch) {
   const workers = navigator.serviceWorker;
   let registration = await within(workers.getRegistration(), 12000, 'The game worker could not be found.');
@@ -414,7 +447,17 @@ async function activeWorker(offlineLaunch) {
     try { await waitFor(latest, 'statechange', () => latest.state === 'activated' || latest.state === 'redundant'); }
     catch (error) { if (!workers.controller) throw error; }
   }
+  // A forced reload (Ctrl+Shift+R) keeps a worker that is already running away from the page for good. One ordinary
+  // reload brings it back.
+  if (!workers.controller && registration.active && !registration.installing) {
+    await Promise.race([new Promise(resolve => workers.addEventListener('controllerchange', resolve, { once: true })), pause(1000)]);
+    if (!workers.controller) {
+      if (reloadOnce()) await new Promise(() => {});
+      throw new Error('The game worker does not reach this page.');
+    }
+  }
   await waitFor(workers, 'controllerchange', () => Boolean(workers.controller));
+  try { sessionStorage.removeItem(reloadMark); } catch { }
   return workers.controller;
 }
 
@@ -432,6 +475,374 @@ async function seedRelease(worker, access) {
   } finally { channel.port1.close(); }
 }
 
+// The service worker unlocks the game's files. A worker can stop in the middle of one without any error, and the page
+// then waits for minutes. So the page watches every file it is waiting for, and downloads and unlocks one itself, from
+// the byte where it stopped, once the worker has stopped or is getting nowhere.
+const workerStartMs = 12_000, fileIdleMs = 5_000, workerReplyMs = 3_000, engineIdleMs = 35_000, partFirstMs = 2_000, partIdleMs = 15_000, partRetryMs = [500, 1500, 4000];
+// Engine pieces are named after their content, so a stored copy is right however old it is.
+const piecesAtOnce = 16;
+
+function pause(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+// Unpacks pieces outside the page's own thread, which has the engine to start. The page does it itself when it must.
+function pieceUnpacker() {
+  const unpack = async bytes => new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  const waiting = new Map(), workers = [];
+  let next = 0;
+  function stop() {
+    for (const worker of workers.splice(0)) worker.terminate();
+    for (const { bytes, resolve } of waiting.values()) resolve(unpack(bytes));
+    waiting.clear();
+  }
+  try {
+    const source = URL.createObjectURL(new Blob([`const unpack = ${unpack};
+      onmessage = async ({ data: [id, bytes] }) => {
+        try { const plain = await unpack(bytes); postMessage([id, plain], [plain]); } catch { postMessage([id]); }
+      };`], { type: 'application/javascript' }));
+    for (let i = 0; i < 3; i++) {
+      const worker = new Worker(source);
+      worker.onerror = stop;
+      worker.onmessage = ({ data: [id, plain] }) => {
+        const { bytes, resolve } = waiting.get(id) ?? {};
+        waiting.delete(id);
+        resolve?.(plain ?? unpack(bytes));
+      };
+      workers.push(worker);
+    }
+  } catch { stop(); }
+  return {
+    stop,
+    async unpack(bytes) {
+      if (!workers.length) return new Uint8Array(await unpack(bytes));
+      return new Uint8Array(await new Promise(resolve => {
+        const id = next++;
+        waiting.set(id, { bytes, resolve });
+        workers[id % workers.length].postMessage([id, bytes]);
+      }));
+    },
+  };
+}
+
+function guardRuntimeFiles({ version, key, pieceKey, split, received, bypassed, failed }) {
+  const root = new URL('runtime/' + version + '/', offlineScope).href;
+  const workerFetch = window.fetch.bind(window);
+  // `direct` is set once for the whole page: the worker did not start, or it no longer answers.
+  let direct = false, asking, told = false;
+  const engineMovedAt = new Map(), swaps = new Set();
+  navigator.serviceWorker.addEventListener('message', ({ data }) => {
+    if (data?.downloadProgress) engineMovedAt.set(data.downloadProgress.path, performance.now());
+  });
+
+  function runtimePath(address) {
+    const url = new URL(address, location.href);
+    if (!url.href.startsWith(root)) return;
+    try { return decodeURIComponent(url.pathname.slice(new URL(root).pathname.length)); } catch { }
+  }
+
+  function bypass(all) {
+    if (all && !direct) {
+      direct = true;
+      for (const swap of swaps) swap();
+      // Unity adds its framework script by itself.
+      for (const script of document.querySelectorAll('script[src]')) {
+        const path = runtimePath(script.src);
+        if (path?.endsWith('.framework.js') && script.onload) replaceElement(script, path);
+      }
+    }
+    if (told) return;
+    told = true;
+    bypassed();
+  }
+
+  // Every worker version answers this message at once, also while it is downloading.
+  function workerAnswers() {
+    return asking ??= new Promise(resolve => {
+      const worker = navigator.serviceWorker.controller;
+      if (!worker) { resolve(false); return; }
+      const finish = answered => {
+        clearTimeout(timer);
+        navigator.serviceWorker.removeEventListener('message', listen);
+        resolve(answered);
+      };
+      const listen = () => finish(true);
+      navigator.serviceWorker.addEventListener('message', listen);
+      const askedAt = performance.now();
+      const timer = setTimeout(() => {
+        // A page that was busy itself has not read the answer yet.
+        if (performance.now() - askedAt > workerReplyMs * 2) setTimeout(() => finish(true), 0);
+        else finish(false);
+      }, workerReplyMs);
+      try { worker.postMessage({ diagnosticWorkerVersion: true }); } catch { finish(false); }
+    }).finally(() => { asking = undefined; });
+  }
+
+  // Watches one file from the worker. `wait` passes a promise on, or rejects once the worker is not going to keep it.
+  function watchFile(path) {
+    let waiting = false, ended = false, movedAt, tick, fail;
+    const stuck = new Promise((_, reject) => { fail = reject; });
+    stuck.catch(() => {});
+    (async () => {
+      while (!ended) {
+        await pause(500);
+        const now = performance.now();
+        // Starting WebAssembly can hold the page for seconds. That time says nothing about the worker.
+        if (now - tick > 3000) movedAt = now;
+        tick = now;
+        if (!waiting || ended) continue;
+        const idle = now - Math.max(movedAt, engineMovedAt.get(path) ?? 0);
+        if (!direct) {
+          if (idle < fileIdleMs) continue;
+          const asked = movedAt, answers = await workerAnswers();
+          tick = performance.now();
+          // The worker retries a download by itself. It reports how far an engine file is, so only those have a limit.
+          if (!waiting || ended || movedAt !== asked || (answers && (!path.startsWith('Build/') || idle < engineIdleMs))) continue;
+          bypass(!answers);
+        }
+        fail(new Error('The game worker stopped sending a file.'));
+        return;
+      }
+    })();
+    return {
+      async wait(promise) {
+        waiting = true;
+        movedAt = performance.now();
+        promise.catch(() => {});
+        try { return await Promise.race([promise, stuck]); }
+        finally { waiting = false; }
+      },
+      end() { ended = true; },
+    };
+  }
+
+  function encryptedParts(path) {
+    const { parts = 1, pieces } = split[path] ?? {};
+    if (pieces) return pieces.map(id => ({ url: new URL('encrypted/pieces/' + id, offlineScope), name: id, key: pieceKey, stored: true }));
+    return Array.from({ length: parts }, (_, part) => {
+      const url = new URL('encrypted/' + path.split('/').map(encodeURIComponent).join('/') + '.enc' + (parts > 1 ? '.' + part : ''), offlineScope);
+      url.searchParams.set('v', version);
+      return { url, name: parts > 1 ? `${path}#${part}/${parts}` : path, key };
+    });
+  }
+
+  async function readPart({ url, name, key, stored }, part, signal, count, file) {
+    const additionalData = new TextEncoder().encode(name);
+    for (let attempt = 0; ; attempt++) {
+      const abort = new AbortController(), onAbort = () => abort.abort();
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+      let timer, bytes = 0, status, failure = 'download-network';
+      const moved = (ms = partIdleMs) => {
+        file.movedAt = performance.now();
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          // On a slow connection one piece waits while the others arrive.
+          if (stored && performance.now() - file.movedAt < partIdleMs) moved();
+          else onAbort();
+        }, ms);
+      };
+      try {
+        // Chrome keeps this request waiting for the stopped worker's own request for the same part. Parts that did
+        // arrive come from the browser's cache at once, so soon try again without that queue.
+        moved(attempt || stored ? partIdleMs : partFirstMs);
+        const saved = attempt ? undefined : await caches.match(url.href, { cacheName: offlineCachePrefix + version }).catch(() => {});
+        const response = saved ?? await workerFetch(url, { signal: abort.signal, cache: attempt ? 'reload' : stored ? 'force-cache' : 'default' });
+        status = response.status;
+        if (!response.ok) { failure = 'download-http'; throw new Error('A game file could not be downloaded.'); }
+        const reader = response.body.getReader(), pieces = [];
+        for (;;) {
+          moved();
+          const { value, done } = await reader.read();
+          if (done) break;
+          pieces.push(value);
+          bytes += value.byteLength;
+          count(value.byteLength);
+        }
+        const sealed = new Uint8Array(await new Blob(pieces).arrayBuffer());
+        failure = 'decrypt';
+        return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData },
+          key, sealed.subarray(12)));
+      } catch (error) {
+        count(-bytes);
+        if (signal.aborted) throw signal.reason ?? error;
+        // One more try gets past a damaged or missing copy in the browser's cache.
+        const limit = failure === 'decrypt' || (status >= 400 && status < 500 && status !== 408 && status !== 429) ? 1 : partRetryMs.length;
+        if (attempt >= limit) throw Object.assign(error, { failure, httpStatus: status, retryCount: attempt, part });
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+      }
+      await pause(partRetryMs[attempt]);
+    }
+  }
+
+  // The file as the worker would send it, without its first `skip` bytes.
+  function unlocked(path, signal, skip = 0) {
+    const parts = encryptedParts(path), pieced = Boolean(split[path]?.pieces), file = {}, ahead = [];
+    const unpacker = pieced ? pieceUnpacker() : undefined;
+    signal.addEventListener('abort', () => unpacker?.stop(), { once: true });
+    let next = 0, started = 0, bytes = 0;
+    const count = more => { bytes += more; if (path.startsWith('Build/')) received(path, bytes); };
+    const packed = new ReadableStream({
+      async pull(controller) {
+        while (started < parts.length && ahead.length < (pieced ? piecesAtOnce : 1)) {
+          const reading = readPart(parts[started], started, signal, count, file)
+            .then(data => unpacker ? unpacker.unpack(data) : data);
+          reading.catch(() => {});
+          ahead.push(reading);
+          started++;
+        }
+        try { controller.enqueue(await ahead.shift()); }
+        catch (error) { unpacker?.stop(); throw error; }
+        if (++next < parts.length) return;
+        unpacker?.stop();
+        controller.close();
+      },
+    });
+    return (pieced ? packed : packed.pipeThrough(new DecompressionStream('gzip'))).pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        const rest = skip ? chunk.subarray(Math.min(skip, chunk.byteLength)) : chunk;
+        skip -= chunk.byteLength - rest.byteLength;
+        if (rest.byteLength) controller.enqueue(rest);
+      },
+    }));
+  }
+
+  async function guardedFetch(path, input, init) {
+    const outer = init?.signal ?? input.signal, abort = new AbortController();
+    const onAbort = () => abort.abort(outer.reason);
+    outer?.addEventListener('abort', onAbort, { once: true });
+    if (outer?.aborted) onAbort();
+    let response, reader, given = 0, own = false;
+    const file = watchFile(path);
+    const finish = () => { file.end(); outer?.removeEventListener('abort', onAbort); };
+    // Ends the worker's answer and goes on with the page's own.
+    function takeOver() {
+      own = true;
+      file.end();
+      const old = reader;
+      old?.cancel().catch(() => {});
+      reader = unlocked(path, abort.signal, given).getReader();
+    }
+    // The worker does not know the pieces, and the page can fetch several at once.
+    if (direct || split[path]?.pieces) takeOver();
+    else {
+      try { response = await file.wait(workerFetch(input, { ...init, signal: abort.signal })); }
+      catch (error) {
+        if (abort.signal.aborted) { finish(); throw error; }
+        takeOver();
+      }
+      if (response && (!response.ok || !response.body)) { finish(); return response; }
+      reader ??= response.body.getReader();
+    }
+    // Know about a missing file before answering, as the worker does.
+    let first;
+    if (!response) {
+      try { first = await reader.read(); }
+      catch (error) {
+        if (abort.signal.aborted) throw error;
+        await failed(path, error);
+        return new Response(null, { status: error.httpStatus >= 400 ? error.httpStatus : 503 });
+      }
+    }
+    const body = new ReadableStream({
+      async pull(controller) {
+        for (;;) {
+          try {
+            const { value, done } = first ?? await (own ? reader.read() : file.wait(reader.read()));
+            first = undefined;
+            if (done) { finish(); controller.close(); return; }
+            given += value.byteLength;
+            controller.enqueue(value);
+            return;
+          } catch (error) {
+            if (own || abort.signal.aborted) {
+              finish();
+              if (!abort.signal.aborted) await failed(path, error);
+              controller.error(error);
+              return;
+            }
+            // Also when the browser ended the worker in the middle of the file.
+            bypass(false);
+            takeOver();
+          }
+        }
+      },
+      cancel(reason) {
+        finish();
+        abort.abort(reason);
+        return reader.cancel(reason).catch(() => {});
+      },
+    }, { highWaterMark: 0 });
+    const headers = response?.headers ?? { 'Cache-Control': 'no-store',
+      'Content-Type': path.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream',
+      ...(split[path]?.bytes && { 'Content-Length': split[path].bytes }) };
+    const answer = new Response(body, { status: 200, headers });
+    // Unity and the error reports read the address, which a new response does not have.
+    Object.defineProperty(answer, 'url', { value: root + path });
+    // A new response also calls a request the game cancelled itself a network error.
+    for (const name of ['arrayBuffer', 'blob', 'json', 'text']) {
+      answer[name] = () => Response.prototype[name].call(answer).catch(error => { throw outer?.aborted ? outer.reason : error; });
+    }
+    return answer;
+  }
+
+  window.fetch = (input, init) => {
+    const request = input instanceof Request ? input : undefined;
+    const path = (init?.method ?? request?.method ?? 'GET').toUpperCase() === 'GET' ? runtimePath(request?.url ?? input) : undefined;
+    // Songs are read in ranges, and the game goes on without one.
+    if (!path || split[path]?.chunkBytes) return workerFetch(input, init);
+    return guardedFetch(path, input, init);
+  };
+
+  // An address for a file the page unlocked itself. Error reports keep naming a script by its own address.
+  async function address(path) {
+    const script = path.endsWith('.js');
+    const pieces = [await new Response(unlocked(path, new AbortController().signal)).arrayBuffer()];
+    if (script) pieces.push(`\n//# sourceURL=${root + path}`);
+    return URL.createObjectURL(new Blob(pieces, { type: script ? 'application/javascript' : 'image/png' }));
+  }
+
+  async function replaceElement(element, path) {
+    try {
+      const source = await address(path);
+      if (element.tagName === 'IMG' || !element.isConnected) { element.src = source; return; }
+      // A script element runs one address only.
+      const script = document.createElement('script');
+      script.src = source;
+      script.onload = () => element.onload?.();
+      script.onerror = () => element.onerror?.();
+      document.head.append(script);
+    } catch (error) {
+      await failed(path, error);
+      element.dispatchEvent(new Event('error'));
+    }
+  }
+
+  return {
+    get direct() { return direct; },
+    address,
+    async imageAddress(path) {
+      try { return await address(path); }
+      catch (error) { await failed(path, error); throw error; }
+    },
+    bypass() { bypass(true); },
+    // Gives an image or a script its address, and the file itself when the worker does not deliver it.
+    load(element, path) {
+      const swap = () => { swaps.delete(swap); replaceElement(element, path); };
+      if (direct) { swap(); return; }
+      const loaded = new Promise(resolve => {
+        element.addEventListener('load', resolve, { once: true });
+        element.addEventListener('error', resolve, { once: true });
+      });
+      swaps.add(swap);
+      loaded.then(() => swaps.delete(swap));
+      element.src = root + path;
+      const file = watchFile(path);
+      file.wait(loaded).catch(() => { if (swaps.has(swap)) swap(); }).finally(() => file.end());
+    },
+  };
+}
+
 async function loadSoccer() {
   const url = new URL(location.href);
   const fragment = new URLSearchParams(url.hash.slice(1));
@@ -443,7 +854,7 @@ async function loadSoccer() {
 
   const { version, manifest, offline: offlineLaunch = false } = await readRelease();
   const text = new TextEncoder();
-  let keyBytes, key, release;
+  let keyBytes, key, pieceKey, release;
   try {
     const salt = Uint8Array.from(version.match(/../g), pair => parseInt(pair, 16));
     const material = await crypto.subtle.importKey('raw', text.encode(password), 'PBKDF2', false, ['deriveBits']);
@@ -452,6 +863,8 @@ async function loadSoccer() {
     const sealed = Uint8Array.from(atob(manifest), char => char.charCodeAt(0));
     const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData: text.encode('manifest') }, key, sealed.subarray(12));
     release = JSON.parse(new TextDecoder().decode(decrypted));
+    if (release.pieceKey) pieceKey = await crypto.subtle.importKey('raw', Uint8Array.from(atob(release.pieceKey), char => char.charCodeAt(0)),
+      'AES-GCM', false, ['decrypt']);
   } catch { return; }
   // The manifest is authenticated; invalid links and failed unlocks never start reporting.
   const diagnostics = window.soccerDiagnostics;
@@ -487,6 +900,10 @@ async function loadSoccer() {
 
   let splash;
   const engineBytes = new Map();
+  function engineReceived(path, bytes) {
+    engineBytes.set(path, bytes);
+    splash?.received([...engineBytes.values()].reduce((sum, bytes) => sum + bytes, 0), release.engineBytes);
+  }
   diagnostics?.stage('service-worker');
   navigator.serviceWorker.addEventListener('message', ({ data, ports }) => {
     try {
@@ -494,8 +911,7 @@ async function loadSoccer() {
       if (data?.assetDiagnostic) diagnostics?.assetFailure(data.assetDiagnostic);
     } catch { /* Diagnostics must not interrupt a key exchange. */ }
     if (data?.downloadProgress) {
-      engineBytes.set(data.downloadProgress.path, data.downloadProgress.received);
-      splash?.received([...engineBytes.values()].reduce((sum, bytes) => sum + bytes, 0), release.engineBytes);
+      engineReceived(data.downloadProgress.path, data.downloadProgress.received);
       return;
     }
     const published = data?.assetDiagnostic?.publishedVersion;
@@ -520,31 +936,52 @@ async function loadSoccer() {
       try { ports[0].postMessage(null); } catch {}
     }
   });
-  const worker = await activeWorker(offlineLaunch);
+  const files = guardRuntimeFiles({ version, key, pieceKey, split: release.split, received: engineReceived,
+    bypassed() {
+      try { diagnostics?.assetFailure({ failure: 'stream', releaseVersion: version, sourceFile: 'loader.js',
+        online: navigator.onLine, hidden: document.hidden }, new Error('The game worker stopped, so the page loads the files itself')); } catch { }
+    },
+    async failed(path, error) {
+      let published;
+      try { ({ version: published } = await fetchRelease()); } catch { }
+      try { diagnostics?.assetFailure({ failure: error?.failure ?? 'decompress', assetPath: path, releaseVersion: version,
+        publishedVersion: published, httpStatus: error?.httpStatus, retryCount: error?.retryCount, part: error?.part, sourceFile: 'loader.js' }); } catch { }
+      if (!published || published === version) return;
+      outdated = true;
+      updates.found();
+      showRecovery(true, startupFailed);
+    },
+  });
+  const screen = document.querySelector('#game');
+  let shaderWarmup;
+  // The link is valid. Load the artwork while the service worker and offline storage get ready.
+  splash = showLoading(screen, files.imageAddress, () => shaderWarmup?.finish());
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     const controller = navigator.serviceWorker.controller;
     if (controller) seedRelease(controller, access).catch(() => {});
   });
-  await seedRelease(worker, access);
-  try { worker.postMessage({ diagnosticWorkerVersion: true }); }
-  catch { /* Older workers identify themselves during the key exchange when supported. */ }
-  const updateOffline = await configureOfflineInstall({ version, manifest }, release, key, offlineLaunch);
+  try {
+    const worker = await within(activeWorker(offlineLaunch).then(async worker => {
+      await seedRelease(worker, access);
+      return worker;
+    }), workerStartMs, 'The game worker did not start.');
+    try { worker.postMessage({ diagnosticWorkerVersion: true }); }
+    catch { /* Older workers identify themselves during the key exchange when supported. */ }
+  } catch { files.bypass(); }
+  const updateOffline = await configureOfflineInstall({ version, manifest }, release, key, pieceKey, offlineLaunch);
 
   caches.delete('UnityCache_GameLab_Miso Ball').catch(() => {});
   document.title = 'Miso Ball';
-  const screen = document.querySelector('#game');
   const assetRoot = './runtime/' + version + '/';
   // The encrypted manifest lists only universally needed, small core packs.
   // The service worker fetches their ciphertext while Unity downloads its engine.
-  if (!offlineLaunch && release.startupPrefetch?.length) {
+  if (!offlineLaunch && !files.direct && release.startupPrefetch?.length) {
     try {
       navigator.serviceWorker.controller.postMessage({ startupPrefetch: {
         version, paths: release.startupPrefetch
       } });
     } catch { /* Unity will request the assets normally. */ }
   }
-  let shaderWarmup;
-  splash = showLoading(screen, assetRoot, () => shaderWarmup?.finish());
   function createCanvas() {
     const canvas = document.createElement('canvas');
     canvas.id = 'unity-canvas';
@@ -570,11 +1007,11 @@ async function loadSoccer() {
     } catch { try { shaderWarmup?.cancel(); } catch { } }
   }
   const loader = document.createElement('script');
-  loader.src = assetRoot + release.build['loader.js'];
   try {
     const loaded = new Promise((resolve, reject) => {
       loader.onload = resolve;
       loader.onerror = () => reject(new Error('The game loader could not be loaded.'));
+      files.load(loader, release.build['loader.js']);
       document.head.append(loader);
     });
     await Promise.all([loaded, splash.ready]);
@@ -582,7 +1019,7 @@ async function loadSoccer() {
     let engineStopped = false;
     const config = {
       dataUrl: assetRoot + release.build.data,
-      frameworkUrl: assetRoot + release.build['framework.js'],
+      frameworkUrl: files.direct ? await files.address(release.build['framework.js']) : assetRoot + release.build['framework.js'],
       codeUrl: assetRoot + release.build.wasm,
       streamingAssetsUrl: assetRoot + 'StreamingAssets',
       companyName: 'GameLab',

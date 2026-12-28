@@ -2,7 +2,7 @@ const prefix = new URL('runtime/', self.registration.scope).pathname;
 const offlineScope = new URL('./', self.registration.scope);
 const offlineCachePrefix = `MisoOffline:${offlineScope.pathname}:`;
 // The packager stamps the exact worker source, independently of the page's release.
-const workerStamp = '51825306c01414ee34021c194fd69971';
+const workerStamp = '48f15eadc63a8eb8433387a493be98ce';
 const isVersion = value => typeof value === 'string' && /^[a-f0-9]{32}(?![\s\S])/.test(value);
 const workerVersion = isVersion(workerStamp) ? workerStamp : undefined;
 
@@ -141,8 +141,10 @@ function raceShell(event) {
   const scripts = [...shellFiles].filter(file => file.endsWith('.js'));
   return event.addRoutes([
     { condition: { requestMode: 'navigate' }, source },
-    // This worker never answers for release.json, so the page need not wait for it either.
+    // This worker never answers for these, so the page need not wait for it either. The page downloads the encrypted
+    // files itself when this worker has stopped.
     { condition: { urlPattern: new URL('release.json', offlineScope).href }, source: 'network' },
+    { condition: { urlPattern: { pathname: offlineScope.pathname + 'encrypted/*' } }, source: 'network' },
     ...scripts.map(file => ({ condition: { urlPattern: new URL(file, offlineScope).href, requestMethod: 'GET' }, source })),
   ]);
 }

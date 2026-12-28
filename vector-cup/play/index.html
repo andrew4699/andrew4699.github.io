@@ -17,7 +17,7 @@
     h1 { font-size: 4rem; margin: 0; }
     #unity-canvas { display: block; width: 100vw; height: 100dvh; background: #171514; outline: none; }
     #soccer-loading { position: fixed; inset: 0; z-index: 1; overflow: hidden; background: #171514; }
-    #opening { position: fixed; inset: 0; display: grid; place-content: center; background: #171514; color: #f5efe8; }
+    #opening { position: fixed; inset: 0; background: #171514; }
     .loading-art { width: 100%; height: 100%; object-fit: cover; }
     .loading-status {
       position: absolute;
@@ -31,6 +31,7 @@
       letter-spacing: calc(1.8 * var(--loading-pixel));
       text-shadow: 0 1px 3px #171514;
     }
+    .loading-status[hidden] { display: none; }
     .loading-label { display: grid; justify-items: end; white-space: nowrap; }
     .loading-label span { grid-area: 1 / 1; }
     .loading-label .loading-progress { grid-area: 2 / 1; min-height: 1.2em; font-variant-numeric: tabular-nums; }
@@ -69,7 +70,7 @@
   // A link with a key in it is still being checked. Without one the page stays a plain 404. Every loader replaces
   // what is inside #game, so a cached older loader clears this too.
   if (/[#&?](unlock|password|variant)=[^&#]/.test(location.href)) {
-    document.querySelector('#game').innerHTML = '<div id="opening">Loading Miso Ball…</div>';
+    document.querySelector('#game').innerHTML = '<div id="opening" aria-busy="true"></div>';
     document.title = 'Miso Ball';
   }
 </script></body>

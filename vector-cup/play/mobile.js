@@ -144,8 +144,13 @@ function installMobileViewport() {
   }
   updateViewport();
   let viewportFrame = 0;
+  let viewportSettleTimers = [];
   function viewportChanged() {
     updateViewport();
+    // WebKit can correct its viewport measurements after rotation or fullscreen
+    // without sending another resize event. Recheck after the transition settles.
+    for (const timer of viewportSettleTimers) clearTimeout(timer);
+    viewportSettleTimers = [setTimeout(updateViewport, 200), setTimeout(updateViewport, 750)];
     if (viewportFrame) return;
     viewportFrame = requestAnimationFrame(() => {
       viewportFrame = 0;
@@ -326,32 +331,55 @@ function installMobileViewport() {
   }).observe(game, { childList: true });
 }
 
-// The browser can release a screen lock when the game goes into the background.
+// The browser can deny or release a screen lock even while the game is visible.
 function keepMobileScreenAwake() {
   if (!navigator.wakeLock) return () => {};
-  let active = true, pageVisible = true, pending = false, retry = false, lock = null;
+  let active = true, pageVisible = true, pending = false, retryRequested = false, lock = null;
+  let retryTimer;
+  const isVisible = () => active && pageVisible && !document.hidden;
+  function cancelRetry() {
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+  }
+  function scheduleRetry() {
+    if (!isVisible() || retryTimer !== undefined) return;
+    // Retry without touch input, including during controller-only play.
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      acquire();
+    }, 2000);
+  }
   async function acquire() {
-    if (!active || !pageVisible || document.hidden || lock) return;
-    if (pending) { retry = true; return; }
+    if (!isVisible() || (lock && !lock.released)) return;
+    if (pending) { retryRequested = true; return; }
+    cancelRetry();
+    lock = null;
     pending = true;
     try {
       const acquired = await navigator.wakeLock.request('screen');
-      if (!active || !pageVisible || document.hidden) {
+      if (!isVisible()) {
         await acquired.release();
         return;
       }
+      if (acquired.released) return;
       lock = acquired;
       lock.addEventListener('release', () => {
-        if (lock === acquired) lock = null;
+        if (lock !== acquired) return;
+        lock = null;
+        scheduleRetry();
       }, { once: true });
-      if (acquired.released) lock = null;
     } catch { /* A hidden page, permission or battery policy can deny the lock. */ }
     finally {
       pending = false;
-      if (retry) { retry = false; acquire(); }
+      if (retryRequested) {
+        retryRequested = false;
+        acquire();
+      }
+      if (!pending && !lock) scheduleRetry();
     }
   }
   function release() {
+    cancelRetry();
     const acquired = lock;
     lock = null;
     acquired?.release().catch(() => {});
@@ -365,7 +393,8 @@ function keepMobileScreenAwake() {
   document.addEventListener('visibilitychange', visibilityChanged);
   window.addEventListener('pagehide', pageHidden);
   window.addEventListener('pageshow', pageShown);
-  // Retry from a real interaction if the browser initially denied the request.
+  window.addEventListener('focus', acquire);
+  // A tap can retry immediately while the timer is pending.
   window.addEventListener('pointerup', acquire, { capture: true, passive: true });
   acquire();
   return () => {
@@ -374,6 +403,7 @@ function keepMobileScreenAwake() {
     document.removeEventListener('visibilitychange', visibilityChanged);
     window.removeEventListener('pagehide', pageHidden);
     window.removeEventListener('pageshow', pageShown);
+    window.removeEventListener('focus', acquire);
     window.removeEventListener('pointerup', acquire, true);
   };
 }
