@@ -9,10 +9,13 @@ function installMobileViewport() {
   if (!mobile || root.classList.contains('soccer-mobile')) return;
   root.classList.add('soccer-mobile');
 
-  // Let the browser keep cutouts outside Unity's input coordinates.
+  // The installed iPhone game can draw underneath cutouts. Keep its controls
+  // inside the browser's safe area even when the canvas is rotated.
+  const edgeToEdge = iphone && navigator.standalone === true;
   const viewport = document.querySelector('meta[name="viewport"]') ?? document.createElement('meta');
+  const viewportContent = 'width=device-width, initial-scale=1, viewport-fit=';
   viewport.name = 'viewport';
-  viewport.content = 'width=device-width, initial-scale=1, viewport-fit=contain';
+  viewport.content = viewportContent + (edgeToEdge ? 'cover' : 'contain');
   if (!viewport.isConnected) document.head.append(viewport);
   if (iphone) {
     // Older iOS versions use this tag to open the saved page as a web app.
@@ -41,10 +44,14 @@ function installMobileViewport() {
     #unity-canvas { position: absolute; inset: 0; }
     #soccer-fullscreen-layer {
       z-index: 3; pointer-events: none;
-      --hud-pixel: min(var(--soccer-view-width) / 670, var(--soccer-view-height) / 360);
+      --hud-pixel: min(
+        (var(--soccer-view-width) - var(--soccer-safe-left, 0px) - var(--soccer-safe-right, 0px)) / 670,
+        (var(--soccer-view-height) - var(--soccer-safe-top, 0px) - var(--soccer-safe-bottom, 0px)) / 360);
     }
     #soccer-fullscreen {
-      position: absolute; right: calc(12 * var(--hud-pixel)); top: calc(10 * var(--hud-pixel));
+      position: absolute;
+      right: calc(var(--soccer-safe-right, 0px) + 12 * var(--hud-pixel));
+      top: calc(var(--soccer-safe-top, 0px) + 10 * var(--hud-pixel));
       width: calc(52 * var(--hud-pixel)); height: calc(52 * var(--hud-pixel));
       display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%;
       pointer-events: auto; cursor: pointer; color: white; background: none;
@@ -99,6 +106,16 @@ function installMobileViewport() {
     }
   `;
   document.head.append(style);
+  const edges = ['top', 'right', 'bottom', 'left'];
+  const safeArea = edgeToEdge ? document.createElement('div') : null;
+  if (safeArea) {
+    safeArea.id = 'soccer-safe-area';
+    safeArea.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;';
+    safeArea.style.padding = edges.map(edge => `env(safe-area-inset-${edge}, 0px)`).join(' ');
+    document.body.append(safeArea);
+  }
+  let safeRect;
+  if (edgeToEdge) window.soccerCanvasSafeArea = () => safeRect;
 
   // Choose a physical landscape direction once. Counter-rotate the browser's
   // viewport when the OS rotates, including upside-down and opposite landscape.
@@ -115,8 +132,10 @@ function installMobileViewport() {
   let lockType = landscapeAngle < 180 ? 'landscape-primary' : 'landscape-secondary';
   let rotation = 0;
   const visual = window.visualViewport;
+  let refitLandscape = false;
   function updateViewport() {
     const angle = screenAngle();
+    if (angle % 180 === 0) refitLandscape = false;
     if (angle === landscapeAngle && orientation?.type?.startsWith('landscape')) lockType = orientation.type;
     rotation = normalizeAngle(landscapeAngle - angle);
     const swapped = rotation % 180 !== 0;
@@ -132,8 +151,16 @@ function installMobileViewport() {
     const height = Math.min(width, swapped ? visibleWidth : visibleHeight);
     const physicalWidth = swapped ? height : width;
     const physicalHeight = swapped ? width : height;
-    const left = (visualFits ? visual.offsetLeft : 0) + (visibleWidth - physicalWidth) / 2;
-    const top = (visualFits ? visual.offsetTop : 0) + (visibleHeight - physicalHeight) / 2;
+    const gapX = (visibleWidth - physicalWidth) / 2;
+    const gapY = (visibleHeight - physicalHeight) / 2;
+    // A refit can leave WebKit reporting offsets outside the installed app's
+    // layout viewport. Only use offsets that fit on the corresponding axis.
+    const offsetLeft = visualFits && (!edgeToEdge ||
+      (visual.offsetLeft >= 0 && visual.offsetLeft + visibleWidth <= innerWidth + 1)) ? visual.offsetLeft : 0;
+    const offsetTop = visualFits && (!edgeToEdge ||
+      (visual.offsetTop >= 0 && visual.offsetTop + visibleHeight <= innerHeight + 1)) ? visual.offsetTop : 0;
+    const left = offsetLeft + gapX;
+    const top = offsetTop + gapY;
     const translateX = rotation === 90 || rotation === 180 ? physicalWidth : 0;
     const translateY = rotation === 180 || rotation === 270 ? physicalHeight : 0;
     root.style.setProperty('--soccer-view-left', left + 'px');
@@ -141,16 +168,49 @@ function installMobileViewport() {
     root.style.setProperty('--soccer-view-width', width + 'px');
     root.style.setProperty('--soccer-view-height', height + 'px');
     root.style.setProperty('--soccer-view-transform', `translate(${translateX}px, ${translateY}px) rotate(${rotation}deg)`);
+    if (safeArea) {
+      const padding = getComputedStyle(safeArea);
+      // The insets are relative to the visible screen edges. iOS can report
+      // nonzero visual viewport offsets even while it fills the display.
+      const gaps = [gapY, gapX, gapY, gapX];
+      const physical = edges.map((edge, i) =>
+        Math.max(0, parseFloat(padding.getPropertyValue('padding-' + edge)) - gaps[i]));
+      const insets = edges.map((_, i) => physical[(i + rotation / 90) % 4]);
+      const [safeTop, safeRight, safeBottom, safeLeft] = insets;
+      if (safeLeft + safeRight >= width || safeTop + safeBottom >= height) return;
+      for (const [i, edge] of edges.entries()) root.style.setProperty('--soccer-safe-' + edge, insets[i] + 'px');
+      // Unity screen rectangles use a bottom-left origin and may use a
+      // different pixel ratio or a buffer awaiting resize.
+      safeRect = [safeLeft / width, safeBottom / height,
+        1 - (safeLeft + safeRight) / width, 1 - (safeTop + safeBottom) / height];
+    }
   }
   updateViewport();
   let viewportFrame = 0;
   let viewportSettleTimers = [];
+  function settleViewport() {
+    updateViewport();
+    if (!edgeToEdge || refitLandscape || screenAngle() % 180 === 0
+      || innerWidth <= innerHeight || visual?.scale !== 1 || Math.abs(visual.height - innerHeight) > 1
+      || innerHeight >= Math.min(screen.width, screen.height) - 1) return;
+
+    // iOS can carry the portrait status bar inset into the Home Screen app's
+    // landscape layout. Changing viewport-fit makes WebKit recalculate it.
+    // Let the system's insets settle in contain mode before expanding again.
+    // Expanding on the next frame can leave a side of the canvas clipped.
+    refitLandscape = true;
+    viewport.content = viewportContent + 'contain';
+    setTimeout(() => {
+      viewport.content = viewportContent + 'cover';
+      viewportChanged();
+    }, 700);
+  }
   function viewportChanged() {
     updateViewport();
     // WebKit can correct its viewport measurements after rotation or fullscreen
     // without sending another resize event. Recheck after the transition settles.
     for (const timer of viewportSettleTimers) clearTimeout(timer);
-    viewportSettleTimers = [setTimeout(updateViewport, 200), setTimeout(updateViewport, 750)];
+    viewportSettleTimers = [setTimeout(updateViewport, 200), setTimeout(settleViewport, 750)];
     if (viewportFrame) return;
     viewportFrame = requestAnimationFrame(() => {
       viewportFrame = 0;
